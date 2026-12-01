@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { fetchApi } from "@/lib/api";
+import { fetchApi, getBaseApiUrl } from "@/lib/api";
 import { FileText, Download, FileSpreadsheet, RefreshCw, CheckCircle } from "lucide-react";
 
 export default function PlatformReportsPage() {
@@ -12,7 +12,7 @@ export default function PlatformReportsPage() {
     try {
       const endpoint = format === "pdf" ? "/reports/export/pdf" : format === "excel" ? "/reports/export/excel" : "/reports/export/csv";
       const token = localStorage.getItem("agentguard_token");
-      const baseUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api").replace(/\/+$/, "");
+      const baseUrl = getBaseApiUrl();
       const res = await fetch(`${baseUrl}${endpoint}?type=${reportType}`, {
         headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {})

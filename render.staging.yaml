@@ -1,0 +1,178 @@
+# =============================================================================
+# AGENTGUARD ISOLATED STAGING INFRASTRUCTURE BLUEPRINT (Render Blueprint Spec)
+# Dedicated Staging Environment — Zero Shared State with Production
+# =============================================================================
+
+envVarGroups:
+  - name: agentguard-staging-shared
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.12
+      - key: ENVIRONMENT
+        value: staging
+      - key: PROJECT_NAME
+        value: AGENTGUARD Staging
+      - key: API_V1_STR
+        value: /api
+      - key: AUTO_BOOTSTRAP_DB
+        value: "false"
+      - key: ALLOW_LOCAL_LOGIN
+        value: "true"
+      - key: CELERY_TASK_ALWAYS_EAGER
+        value: "false"
+      - key: EMAIL_PROVIDER
+        value: MOCK
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_STORAGE_BACKEND
+        value: REDIS
+      - key: RATE_LIMIT_TRUST_CLOUDFLARE_HEADERS
+        value: "false"
+      - key: BILLING_WEBHOOK_VERIFICATION_MANDATORY
+        value: "true"
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Dedicated Staging Managed Redis / Key Value Broker Service
+  # ---------------------------------------------------------------------------
+  - type: keyvalue
+    name: agentguard-staging-redis
+    region: singapore
+    plan: starter
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+
+  # ---------------------------------------------------------------------------
+  # 2. Staging Web API Service (FastAPI / Uvicorn)
+  # ---------------------------------------------------------------------------
+  - type: web
+    name: agentguard-staging-backend
+    runtime: python
+    region: singapore
+    plan: starter
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --ws-ping-interval 20 --ws-ping-timeout 20
+    healthCheckPath: /health/ready
+    envVars:
+      - fromGroup: agentguard-staging-shared
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        sync: false
+      - key: LOCAL_AES_MASTER_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: TRUSTED_HOSTS
+        sync: false
+
+  # ---------------------------------------------------------------------------
+  # 3. Staging Asynchronous Celery Worker Service
+  # ---------------------------------------------------------------------------
+  - type: worker
+    name: agentguard-staging-worker
+    runtime: python
+    region: singapore
+    plan: starter
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: celery -A celery_app.celery_app worker --loglevel=info --concurrency=4 -Q celery
+    envVars:
+      - fromGroup: agentguard-staging-shared
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        sync: false
+      - key: LOCAL_AES_MASTER_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+
+  # ---------------------------------------------------------------------------
+  # 4. Staging Periodic Celery Beat Scheduler Service
+  # ---------------------------------------------------------------------------
+  - type: worker
+    name: agentguard-staging-beat
+    runtime: python
+    region: singapore
+    plan: starter
+    numInstances: 1
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: celery -A celery_app.celery_app beat --loglevel=info
+    envVars:
+      - fromGroup: agentguard-staging-shared
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          type: keyvalue
+          name: agentguard-staging-redis
+          property: connectionString
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        sync: false
+      - key: LOCAL_AES_MASTER_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

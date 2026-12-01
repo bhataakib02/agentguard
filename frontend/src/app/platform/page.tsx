@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
-import { fetchApi } from "@/lib/api";
+import { fetchApi, getBaseApiUrl } from "@/lib/api";
 import {
   Building,
   Users,
@@ -163,7 +163,7 @@ export default function PlatformDashboardPage() {
   const handleExportDashboard = async () => {
     try {
       const token = localStorage.getItem("agentguard_token") || localStorage.getItem("token");
-      const baseUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api").replace(/\/+$/, "");
+      const baseUrl = getBaseApiUrl();
       const res = await fetch(`${baseUrl}/reports/export/pdf?type=executive`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });

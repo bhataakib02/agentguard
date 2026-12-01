@@ -42,18 +42,37 @@ def verify_supabase_token(token: str) -> Optional[Tuple[str, str]]:
     supabase_jwt_secret = getattr(settings, "SUPABASE_JWT_SECRET", None) or os.getenv("SUPABASE_JWT_SECRET")
     if supabase_jwt_secret:
         try:
-            payload = jwt.decode(token, supabase_jwt_secret, algorithms=["HS256"], audience="authenticated")
+            payload = jwt.decode(
+                token,
+                supabase_jwt_secret,
+                algorithms=["HS256"],
+                audience="authenticated",
+                options={"verify_exp": True, "require_exp": True}
+            )
             user_id = payload.get("sub")
             email = payload.get("email")
-            if user_id:
+            if user_id and payload.get("role") != "anon":
                 _supabase_token_cache[token] = (now, str(user_id), email or "")
                 return str(user_id), email or ""
         except JWTError:
             pass
 
     # 3. Authoritative verification via Supabase Auth API
-    supabase_url = getattr(settings, "SUPABASE_URL", "https://xjragvyzlailmtfwjfnm.supabase.co").rstrip("/")
-    api_key = getattr(settings, "SUPABASE_PUBLISHABLE_KEY", "")
+    is_staging = getattr(settings, "ENVIRONMENT", "").lower() == "staging"
+    raw_sb_url = getattr(settings, "SUPABASE_URL", "").strip().rstrip("/")
+    api_key = getattr(settings, "SUPABASE_PUBLISHABLE_KEY", "").strip()
+
+    if is_staging:
+        if (
+            not raw_sb_url
+            or "xjragvyzlailmtfwjfnm" in raw_sb_url.lower()
+            or not api_key
+            or api_key == "sb_publishable_ShxAT_hZy_0hMbhdceiw0A_7zB8Xjmq"
+        ):
+            logger.error("[Security] Blocked Supabase token verification fallback to production project in staging.")
+            return None
+
+    supabase_url = raw_sb_url or "https://xjragvyzlailmtfwjfnm.supabase.co"
 
     verify_url = f"{supabase_url}/auth/v1/user"
     req = urllib.request.Request(

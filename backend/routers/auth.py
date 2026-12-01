@@ -1229,9 +1229,10 @@ def issue_ws_ticket(current_user: models.User = Depends(get_current_user)):
         )
     except RuntimeError as e:
         logger.error(f"[WebSocket Ticket] Issuance blocked: {e}")
+        env_name = getattr(settings, "ENVIRONMENT", "production").lower()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Distributed session storage unavailable in production environment"
+            detail=f"Distributed session storage unavailable in {env_name} environment"
         )
     return {"ticket": ticket, "expires_in": 60, "token_type": "ws_ticket"}
 

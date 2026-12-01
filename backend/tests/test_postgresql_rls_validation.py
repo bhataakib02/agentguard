@@ -293,3 +293,40 @@ class TestPostgreSQLRLSValidation(unittest.TestCase):
                 # Connected as postgres / service_role
                 res = conn.execute(text("SELECT count(*) FROM public.organizations;")).scalar()
                 self.assertIsNotNone(res)
+
+    def test_16_alembic_version_inaccessible_to_client_roles(self):
+        """Verifies that public.alembic_version (when present) blocks anon and authenticated roles."""
+        with self.engine.connect() as conn:
+            has_alembic = conn.execute(
+                text("SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'alembic_version';")
+            ).scalar()
+            if not has_alembic:
+                return
+            for role in ("anon", "authenticated"):
+                with conn.begin():
+                    conn.execute(text(f"SET LOCAL ROLE {role};"))
+                    with pytest.raises(Exception) as exc_info:
+                        conn.execute(text("SELECT * FROM public.alembic_version;"))
+                    self.assertIn("permission denied", str(exc_info.value).lower())
+
+    def test_17_provenance_events_cross_tenant_delegation_rejected(self):
+        """Verifies provenance_events rejects cross-tenant delegated_agent_id linking under RLS."""
+        with self.engine.connect() as conn:
+            with conn.begin():
+                conn.execute(text("SET LOCAL ROLE authenticated;"))
+                conn.execute(text(f"SET LOCAL request.jwt.claims = '{{\"app_metadata\": {{\"org_id\": \"{self.org1_id}\"}}}}';"))
+
+                # Same-org provenance event without cross-tenant delegation succeeds
+                ok_id = str(uuid.uuid4())
+                conn.execute(text(f"""
+                    INSERT INTO public.provenance_events (id, agent_id, action, event_type, status)
+                    VALUES ('{ok_id}', '{self.agent1_id}', 'READ', 'DELEGATION', 'RECORDED');
+                """))
+
+                # Cross-tenant delegated_agent_id referencing Tenant B agent must fail RLS WITH CHECK
+                bad_id = str(uuid.uuid4())
+                with pytest.raises(Exception):
+                    conn.execute(text(f"""
+                        INSERT INTO public.provenance_events (id, agent_id, delegated_agent_id, action, event_type, status)
+                        VALUES ('{bad_id}', '{self.agent1_id}', '{self.agent2_id}', 'DELEGATE', 'DELEGATION', 'RECORDED');
+                    """))

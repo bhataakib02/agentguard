@@ -75,7 +75,7 @@ Confirm that Alembic has created all 50 application tables and stamped baseline 
 psql "$STAGING_DATABASE_URL" -t -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';"
 # Expected: >= 50
 psql "$STAGING_DATABASE_URL" -c "SELECT version_num FROM alembic_version;"
-# Expected: 0002_add_otp_challenges_table
+# Expected: 0002_add_otp_challenges
 ```
 
 ### Step 6: Review Migration Script Integrity

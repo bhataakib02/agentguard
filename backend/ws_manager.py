@@ -171,7 +171,13 @@ class WebSocketTicketManager:
         self._active_tickets: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._redis_client = redis_client
+        self._injected_redis_client = redis_client is not None
         self._redis_checked = False
+
+    def _reset_transient_redis(self):
+        if not self._injected_redis_client:
+            self._redis_client = None
+            self._redis_checked = False
 
     def _get_redis(self):
         if self._redis_client is not None:
@@ -198,6 +204,10 @@ class WebSocketTicketManager:
         env = getattr(settings, "ENVIRONMENT", "production").lower()
         return env == "production"
 
+    def _is_strict_cloud(self) -> bool:
+        env = getattr(settings, "ENVIRONMENT", "production").lower()
+        return env in ("production", "staging")
+
     def issue_ticket(
         self,
         user_id: str,
@@ -210,28 +220,31 @@ class WebSocketTicketManager:
         ttl = ttl_seconds if ttl_seconds is not None else self.ttl_seconds
         exp = now + ttl
         ticket_id = str(uuid.uuid4())
+        env = getattr(settings, "ENVIRONMENT", "production").lower()
 
         r = self._get_redis()
-        if self._is_production():
+        if self._is_strict_cloud():
             if r is None:
                 raise RuntimeError(
-                    "[AgentGuard Security Error] Production environment requires shared Redis ticket storage for multi-instance WebSocket security. "
-                    "In-memory fallback is strictly prohibited in production."
+                    f"[AgentGuard Security Error] {env.capitalize()} environment requires shared Redis ticket storage for multi-instance WebSocket security. "
+                    f"In-memory fallback is strictly prohibited in {env}."
                 )
             try:
                 # Distributed store: store ticket ID with TTL in Redis
                 r.set(f"agentguard:ws_ticket:{ticket_id}", "ACTIVE", ex=max(int(ttl), 1))
             except Exception as e:
-                logger.error(f"[WebSocketTicketManager] Production Redis ticket storage write failure: {e}")
+                self._reset_transient_redis()
+                logger.error(f"[WebSocketTicketManager] {env.capitalize()} Redis ticket storage write failure: {e}")
                 raise RuntimeError(
-                    f"[AgentGuard Security Error] Failed to persist distributed WebSocket ticket in Redis: {e}"
+                    f"[AgentGuard Security Error] Failed to persist distributed WebSocket ticket in Redis ({env}): {e}"
                 )
         else:
             if r is not None:
                 try:
                     r.set(f"agentguard:ws_ticket:{ticket_id}", "ACTIVE", ex=max(int(ttl), 1))
                 except Exception as e:
-                    logger.warning(f"[WebSocketTicketManager] Redis set ticket failed in dev: {e}; using local memory.")
+                    self._reset_transient_redis()
+                    logger.warning(f"[WebSocketTicketManager] Redis set ticket failed in {env}: {e}; using local memory.")
                     with self._lock:
                         self._cleanup_expired(now)
                         self._active_tickets[ticket_id] = exp
@@ -249,11 +262,14 @@ class WebSocketTicketManager:
             "email": email or "",
             "token_type": "ws_ticket",
             "iat": int(now),
-            "exp": int(exp)
+            "exp": int(exp),
+            "exact_exp": exp
         }
         return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
     def consume_ticket(self, ticket_token: str) -> Optional[Dict[str, Any]]:
+        if not ticket_token or not isinstance(ticket_token, str):
+            return None
         try:
             payload = jwt.decode(ticket_token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         except JWTError:
@@ -262,17 +278,22 @@ class WebSocketTicketManager:
         if payload.get("token_type") != "ws_ticket":
             return None
 
+        exact_exp = payload.get("exact_exp")
+        if exact_exp is not None and time.time() > float(exact_exp):
+            return None
+
         ticket_id = payload.get("ticket_id")
         if not ticket_id:
             return None
 
         now = time.time()
+        env = getattr(settings, "ENVIRONMENT", "production").lower()
         r = self._get_redis()
 
-        if self._is_production():
+        if self._is_strict_cloud():
             if r is None:
                 logger.error(
-                    "[AgentGuard Security Error] Production environment requires Redis for ticket redemption. In-memory fallback is disallowed."
+                    f"[AgentGuard Security Error] {env.capitalize()} environment requires Redis for ticket redemption. In-memory fallback is disallowed."
                 )
                 return None
             try:
@@ -281,8 +302,10 @@ class WebSocketTicketManager:
                 if deleted != 1:
                     # Already consumed or expired
                     return None
+                return payload
             except Exception as e:
-                logger.error(f"[WebSocketTicketManager] Production Redis ticket redemption error: {e}")
+                self._reset_transient_redis()
+                logger.error(f"[WebSocketTicketManager] {env.capitalize()} Redis ticket redemption error: {e}")
                 return None
         else:
             if r is not None:
@@ -290,8 +313,10 @@ class WebSocketTicketManager:
                     deleted = r.delete(f"agentguard:ws_ticket:{ticket_id}")
                     if deleted == 1:
                         return payload
+                    return None
                 except Exception as e:
-                    logger.warning(f"[WebSocketTicketManager] Redis delete ticket error in dev: {e}")
+                    self._reset_transient_redis()
+                    logger.warning(f"[WebSocketTicketManager] Redis delete ticket error in {env}: {e}")
 
             with self._lock:
                 self._cleanup_expired(now)

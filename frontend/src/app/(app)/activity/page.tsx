@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { getWsUrl } from "@/lib/api";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { Radio, Activity, RefreshCw } from "lucide-react";
 
@@ -13,10 +14,7 @@ export default function ActivityFeedPage() {
 
     try {
       const token = typeof window !== "undefined" ? localStorage.getItem("agentguard_token") : null;
-      const defaultWsUrl = typeof window !== "undefined" && window.location.protocol === "https:"
-        ? `wss://${window.location.host}/ws`
-        : "ws://localhost:8000/ws";
-      const wsUrl = process.env.NEXT_PUBLIC_WS_URL || defaultWsUrl;
+      const wsUrl = getWsUrl();
       const separator = wsUrl.includes("?") ? "&" : "?";
       const connectionUrl = token
         ? `${wsUrl}${separator}token=${encodeURIComponent(token)}`

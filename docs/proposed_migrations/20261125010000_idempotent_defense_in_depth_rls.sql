@@ -12,9 +12,13 @@ BEGIN;
 -- -----------------------------------------------------------------------------
 -- 1. HARDENED HELPER FUNCTIONS & TENANT CONTEXT RESOLUTION
 -- -----------------------------------------------------------------------------
--- Removes untrusted GUC spoofing paths. For client PostgREST roles, identity
--- is resolved strictly from verified JWT claims or authoritative database profiles.
--- Backend transaction-scoped GUCs are honored only for trusted service roles.
+-- Note on Table Ownership & FORCE ROW LEVEL SECURITY:
+-- All tables are owned by the Supabase PostgreSQL superuser/BYPASSRLS role (`postgres`) and
+-- accessed by FastAPI/Celery via `DATABASE_URL` or `service_role` (which hold `BYPASSRLS`).
+-- `ENABLE ROW LEVEL SECURITY` (without `FORCE`) preserves Alembic migrations, `ensure_canonical_plans()`,
+-- pre-auth OTP/session lookups, and cross-tenant Celery retention jobs while strictly isolating
+-- direct PostgREST `anon` and `authenticated` callers. Backend API routes enforce tenant isolation
+-- via FastAPI RBAC dependencies and org-scoped queries.
 
 CREATE OR REPLACE FUNCTION public.current_org_id()
 RETURNS uuid
@@ -381,7 +385,6 @@ DECLARE
         'capability_tokens',
         'circuit_breakers',
         'permissions',
-        'provenance_events',
         'reputation_scores',
         'resource_usages',
         'risk_scores',
@@ -403,6 +406,56 @@ BEGIN
             EXECUTE format('CREATE POLICY tenant_isolation ON public.%I FOR ALL TO authenticated USING (public.is_super_admin() OR EXISTS (SELECT 1 FROM public.agents WHERE public.agents.id = public.%I.agent_id AND public.agents.org_id = public.current_org_id())) WITH CHECK (public.is_super_admin() OR EXISTS (SELECT 1 FROM public.agents WHERE public.agents.id = public.%I.agent_id AND public.agents.org_id = public.current_org_id()));', tbl, tbl, tbl);
         END IF;
     END LOOP;
+END $$;
+
+-- Provenance Events (Validates primary agent_id AND non-null delegated_agent_id ownership)
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'provenance_events') THEN
+        ALTER TABLE public.provenance_events ENABLE ROW LEVEL SECURITY;
+
+        DROP POLICY IF EXISTS service_role_all ON public.provenance_events;
+        CREATE POLICY service_role_all ON public.provenance_events FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+        DROP POLICY IF EXISTS tenant_isolation ON public.provenance_events;
+        CREATE POLICY tenant_isolation ON public.provenance_events FOR ALL TO authenticated
+            USING (
+                public.is_super_admin()
+                OR (
+                    EXISTS (
+                        SELECT 1 FROM public.agents
+                        WHERE public.agents.id = public.provenance_events.agent_id
+                          AND public.agents.org_id = public.current_org_id()
+                    )
+                    AND (
+                        public.provenance_events.delegated_agent_id IS NULL
+                        OR EXISTS (
+                            SELECT 1 FROM public.agents
+                            WHERE public.agents.id = public.provenance_events.delegated_agent_id
+                              AND public.agents.org_id = public.current_org_id()
+                        )
+                    )
+                )
+            )
+            WITH CHECK (
+                public.is_super_admin()
+                OR (
+                    EXISTS (
+                        SELECT 1 FROM public.agents
+                        WHERE public.agents.id = public.provenance_events.agent_id
+                          AND public.agents.org_id = public.current_org_id()
+                    )
+                    AND (
+                        public.provenance_events.delegated_agent_id IS NULL
+                        OR EXISTS (
+                            SELECT 1 FROM public.agents
+                            WHERE public.agents.id = public.provenance_events.delegated_agent_id
+                              AND public.agents.org_id = public.current_org_id()
+                        )
+                    )
+                )
+            );
+    END IF;
 END $$;
 
 -- Notifications (Scoped per-user within tenant to prevent cross-user snooping)
@@ -557,10 +610,22 @@ REVOKE TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA public FROM authent
 -- 3. Grant scoped CRUD to authenticated (governed by RLS policies above)
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
 
--- 4. Specifically enforce table-level write denials for sensitive/immutable tables
+-- 4. Specifically enforce table-level write denials for sensitive/immutable/internal tables
 REVOKE UPDATE, DELETE ON public.audit_logs FROM authenticated;
 REVOKE ALL ON public.sessions FROM anon, authenticated;
 REVOKE ALL ON public.otp_challenges FROM anon, authenticated;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'alembic_version') THEN
+        ALTER TABLE public.alembic_version ENABLE ROW LEVEL SECURITY;
+
+        DROP POLICY IF EXISTS service_role_all ON public.alembic_version;
+        CREATE POLICY service_role_all ON public.alembic_version FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+        REVOKE ALL ON public.alembic_version FROM anon, authenticated;
+    END IF;
+END $$;
 
 -- 5. Full application access for trusted service_role
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;

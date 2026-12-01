@@ -1,10 +1,33 @@
 import os
+import re
 from dotenv import load_dotenv
 
 # Load environment variables from .env if present
 env_path = os.path.join(os.path.dirname(__file__), ".env")
 if os.path.exists(env_path):
     load_dotenv(env_path)
+
+_PROD_SUPABASE_REF = "xjragvyzlailmtfwjfnm"
+_PROD_SUPABASE_URL = "https://xjragvyzlailmtfwjfnm.supabase.co"
+_PROD_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_ShxAT_hZy_0hMbhdceiw0A_7zB8Xjmq"
+_PROD_FRONTEND_ORIGINS = (
+    "https://agentguard.vercel.app",
+    "https://agentguard-beta-ten.vercel.app",
+)
+_PROD_HOSTNAMES = (
+    "agentguard.vercel.app",
+    "agentguard-beta-ten.vercel.app",
+    "agentguard-backend.onrender.com",
+    "agentguard-spfg.onrender.com",
+)
+_STAGING_REGEX_FORBIDDEN_SAMPLES = (
+    "https://evil-attacker.vercel.app",
+    "https://agentguard.vercel.app",
+    "https://agentguard-beta-ten.vercel.app",
+    "https://attacker.example.com",
+    "http://localhost:3000",
+)
+
 
 class Settings:
     PROJECT_NAME: str = "AGENTGUARD"
@@ -19,6 +42,9 @@ class Settings:
     def reload(self):
         # Environment configuration
         self.ENVIRONMENT = os.getenv("ENVIRONMENT", "production").lower()
+        is_prod = self.ENVIRONMENT == "production"
+        is_staging = self.ENVIRONMENT == "staging"
+        is_strict_cloud = is_prod or is_staging
 
         # Git Commit Identification (Injected by Render as RENDER_GIT_COMMIT, or fallback)
         self.COMMIT_SHA = (
@@ -37,11 +63,11 @@ class Settings:
             "agentguard-default-key-for-dev",
         }
 
-        if self.ENVIRONMENT == "production":
+        if is_strict_cloud:
             if not raw_secret or raw_secret in insecure_placeholders or len(raw_secret) < 32:
                 raise RuntimeError(
-                    "[AgentGuard Security Error] Production environment requires a strong, securely provisioned SECRET_KEY (minimum 32 characters). "
-                    "Ephemeral key generation or insecure default keys in production are strictly prohibited."
+                    f"[AgentGuard Security Error] {self.ENVIRONMENT.capitalize()} environment requires a strong, securely provisioned SECRET_KEY (minimum 32 characters). "
+                    f"Ephemeral key generation or insecure default keys in {self.ENVIRONMENT} are strictly prohibited."
                 )
             self.SECRET_KEY = raw_secret
         else:
@@ -55,17 +81,21 @@ class Settings:
         # In production, local-login fallback is strictly disabled unless explicitly enabled via environment variable
         self.ALLOW_LOCAL_LOGIN = os.getenv(
             "ALLOW_LOCAL_LOGIN",
-            "False" if self.ENVIRONMENT == "production" else "True"
+            "False" if is_prod else "True"
         ).lower() in ("true", "1")
 
         # CORS configuration
         cors_origins_env = os.getenv("CORS_ORIGINS", "")
         if cors_origins_env:
             self.CORS_ORIGINS = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip()]
-        elif self.ENVIRONMENT == "production":
+        elif is_prod:
             self.CORS_ORIGINS = [
                 "https://agentguard.vercel.app",
                 "https://agentguard-beta-ten.vercel.app",
+            ]
+        elif is_staging:
+            self.CORS_ORIGINS = [
+                "https://agentguard-staging.vercel.app",
             ]
         else:
             self.CORS_ORIGINS = [
@@ -76,14 +106,18 @@ class Settings:
                 "https://agentguard.vercel.app",
                 "https://agentguard-beta-ten.vercel.app",
             ]
-        self.CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", None if self.ENVIRONMENT == "production" else r"^https://([a-zA-Z0-9_-]+\.)?vercel\.app$")
+
+        raw_cors_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip()
+        self.CORS_ORIGIN_REGEX = raw_cors_regex if raw_cors_regex else (
+            None if is_strict_cloud else r"^https://([a-zA-Z0-9_-]+\.)?vercel\.app$"
+        )
 
         # Trusted Hosts Configuration
         trusted_hosts_env = os.getenv("TRUSTED_HOSTS", "")
         if trusted_hosts_env:
             self.TRUSTED_HOSTS = [h.strip() for h in trusted_hosts_env.split(",") if h.strip()]
-        else:
-            self.TRUSTED_HOSTS = ["*"] if self.ENVIRONMENT != "production" else [
+        elif is_prod:
+            self.TRUSTED_HOSTS = [
                 "localhost",
                 "127.0.0.1",
                 "testserver",
@@ -92,6 +126,52 @@ class Settings:
                 "agentguard-backend.onrender.com",
                 "agentguard-spfg.onrender.com",
             ]
+        elif is_staging:
+            self.TRUSTED_HOSTS = [
+                "agentguard-staging-backend.onrender.com",
+                "localhost",
+                "127.0.0.1",
+                "testserver",
+            ]
+        else:
+            self.TRUSTED_HOSTS = ["*"]
+
+        if is_staging:
+            if not self.CORS_ORIGINS or "*" in self.CORS_ORIGINS:
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging CORS_ORIGINS cannot be empty or contain wildcard '*'."
+                )
+            for origin in self.CORS_ORIGINS:
+                origin_lower = origin.lower().rstrip("/")
+                if any(prod_host in origin_lower for prod_host in _PROD_HOSTNAMES):
+                    raise RuntimeError(
+                        f"[AgentGuard Staging Isolation Error] Staging CORS_ORIGINS cannot include production origin '{origin}'."
+                    )
+
+            if self.CORS_ORIGIN_REGEX:
+                try:
+                    compiled_regex = re.compile(self.CORS_ORIGIN_REGEX)
+                except re.error as exc:
+                    raise RuntimeError(
+                        f"[AgentGuard Staging Isolation Error] Invalid CORS_ORIGIN_REGEX in staging: {exc}"
+                    )
+                for forbidden_sample in _STAGING_REGEX_FORBIDDEN_SAMPLES:
+                    if compiled_regex.fullmatch(forbidden_sample):
+                        raise RuntimeError(
+                            "[AgentGuard Staging Isolation Error] Overly permissive CORS_ORIGIN_REGEX in staging: "
+                            f"pattern admits prohibited origin '{forbidden_sample}'."
+                        )
+
+            if not self.TRUSTED_HOSTS or "*" in self.TRUSTED_HOSTS:
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging TRUSTED_HOSTS cannot be empty or contain wildcard '*'."
+                )
+            for host in self.TRUSTED_HOSTS:
+                host_lower = host.lower().strip()
+                if any(prod_host in host_lower for prod_host in _PROD_HOSTNAMES):
+                    raise RuntimeError(
+                        f"[AgentGuard Staging Isolation Error] Staging TRUSTED_HOSTS cannot include production host '{host}'."
+                    )
 
         # Database Connection Pool Settings
         self.DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "10"))
@@ -99,35 +179,74 @@ class Settings:
         self.DB_POOL_TIMEOUT = int(os.getenv("DB_POOL_TIMEOUT", "30"))
 
         # Database Initialization / Migration Strategy
-        # In production, do not run automated DDL schema migrations during web startup
+        # In production/staging, do not run automated DDL schema migrations during web startup
         self.AUTO_BOOTSTRAP_DB = os.getenv(
             "AUTO_BOOTSTRAP_DB",
-            "False" if self.ENVIRONMENT == "production" else "True"
+            "False" if is_strict_cloud else "True"
         ).lower() in ("true", "1")
 
         # Supabase PostgreSQL Configuration
-        self.SUPABASE_URL = os.getenv("SUPABASE_URL", "https://xjragvyzlailmtfwjfnm.supabase.co")
-        self.SUPABASE_PUBLISHABLE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_ShxAT_hZy_0hMbhdceiw0A_7zB8Xjmq")
-        self.SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
+        raw_sb_url = os.getenv("SUPABASE_URL", "").strip()
+        raw_sb_pub_key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+        raw_sb_jwt_secret = os.getenv("SUPABASE_JWT_SECRET", "").strip()
+
+        if is_staging:
+            if not raw_sb_url or not raw_sb_url.startswith("https://") or _PROD_SUPABASE_REF in raw_sb_url.lower():
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging requires an explicit non-production SUPABASE_URL. "
+                    "Silent fallback to the production Supabase project is strictly prohibited."
+                )
+            if (
+                not raw_sb_pub_key
+                or raw_sb_pub_key == _PROD_SUPABASE_PUBLISHABLE_KEY
+                or raw_sb_pub_key.startswith("your-")
+            ):
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging requires an explicit non-production SUPABASE_PUBLISHABLE_KEY."
+                )
+            if not raw_sb_jwt_secret or len(raw_sb_jwt_secret) < 16:
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging requires an explicit SUPABASE_JWT_SECRET (>= 16 characters)."
+                )
+            self.SUPABASE_URL = raw_sb_url
+            self.SUPABASE_PUBLISHABLE_KEY = raw_sb_pub_key
+            self.SUPABASE_JWT_SECRET = raw_sb_jwt_secret
+        else:
+            self.SUPABASE_URL = raw_sb_url or _PROD_SUPABASE_URL
+            self.SUPABASE_PUBLISHABLE_KEY = raw_sb_pub_key or _PROD_SUPABASE_PUBLISHABLE_KEY
+            self.SUPABASE_JWT_SECRET = raw_sb_jwt_secret
 
         # DATABASE_URL for Supabase PostgreSQL
         raw_db_url = os.getenv("DATABASE_URL", "").strip()
 
         if raw_db_url.startswith("postgres://"):
-            self.DATABASE_URL = raw_db_url.replace("postgres://", "postgresql://", 1)
+            normalized_db_url = raw_db_url.replace("postgres://", "postgresql://", 1)
         elif raw_db_url.startswith("postgresql://"):
-            self.DATABASE_URL = raw_db_url
-        elif self.ENVIRONMENT == "production":
+            normalized_db_url = raw_db_url
+        else:
+            normalized_db_url = ""
+
+        if is_staging:
+            if not normalized_db_url:
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging requires a valid PostgreSQL DATABASE_URL. "
+                    "Silent fallback to SQLite in staging is strictly prohibited."
+                )
+            if _PROD_SUPABASE_REF in normalized_db_url.lower():
+                raise RuntimeError(
+                    "[AgentGuard Staging Isolation Error] Staging DATABASE_URL cannot target the production Supabase database."
+                )
+            self.DATABASE_URL = normalized_db_url
+        elif normalized_db_url:
+            self.DATABASE_URL = normalized_db_url
+        elif is_prod:
             raise RuntimeError(
                 "[AgentGuard Configuration Error] Production environment requires a valid PostgreSQL DATABASE_URL. "
                 "Silent fallback to SQLite in production is strictly prohibited."
             )
         else:
             # Explicit SQLite fallback allowed only for development/testing
-            self.DATABASE_URL = os.getenv(
-                "DATABASE_URL",
-                f"sqlite:///{os.path.join(os.path.dirname(__file__), 'agentguard.db')}"
-            )
+            self.DATABASE_URL = raw_db_url or f"sqlite:///{os.path.join(os.path.dirname(__file__), 'agentguard.db')}"
 
         # -------------------------------------------------------------------------
         # PHASE 6D: Production Infrastructure Configuration

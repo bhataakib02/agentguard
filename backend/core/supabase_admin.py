@@ -44,10 +44,13 @@ class SupabaseAdminClient:
     """
 
     def __init__(self):
-        self.supabase_url = os.getenv(
-            "SUPABASE_URL",
-            "https://xjragvyzlailmtfwjfnm.supabase.co"
-        ).rstrip("/")
+        env_name = os.getenv("ENVIRONMENT", "production").lower()
+        raw_sb_url = os.getenv("SUPABASE_URL", "").strip()
+        if env_name == "staging" and (not raw_sb_url or "xjragvyzlailmtfwjfnm" in raw_sb_url.lower()):
+            raise RuntimeError(
+                "[AgentGuard Staging Isolation Error] SupabaseAdminClient requires an explicit non-production SUPABASE_URL in staging."
+            )
+        self.supabase_url = (raw_sb_url or "https://xjragvyzlailmtfwjfnm.supabase.co").rstrip("/")
         self.service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
         self.admin_api = f"{self.supabase_url}/auth/v1/admin/users"
 
@@ -71,6 +74,17 @@ class SupabaseAdminClient:
         """
         if not self.is_configured:
             return 0, None
+
+        active_env = os.getenv("ENVIRONMENT", "").lower()
+        try:
+            from config import settings as _cfg_settings
+            active_env = getattr(_cfg_settings, "ENVIRONMENT", active_env).lower()
+        except Exception:
+            pass
+        if active_env == "staging" and ("xjragvyzlailmtfwjfnm" in url.lower() or not self.supabase_url):
+            raise RuntimeError(
+                "[AgentGuard Staging Isolation Error] Blocked SupabaseAdminClient call targeting production Supabase project in staging."
+            )
 
         headers = {
             "apikey": self.service_role_key,

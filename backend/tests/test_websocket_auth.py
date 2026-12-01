@@ -304,3 +304,143 @@ class TestWebSocketAuthAndTickets:
                 res = client.post("/api/v1/auth/ws-ticket", headers=headers)
                 assert res.status_code == 503
                 assert "Distributed session storage unavailable in production" in res.json()["detail"]
+
+    def test_11_staging_fails_closed_when_redis_unavailable(self):
+        """
+        Checkpoint 1.5 Task 1: Staging MUST fail closed when Redis is unavailable or unconfigured.
+        In-memory fallback is strictly prohibited in staging.
+        """
+        from unittest.mock import patch
+        from config import settings
+
+        staging_manager = WebSocketTicketManager()
+        staging_manager._redis_client = None
+        staging_manager._redis_checked = True
+        # Plant a bogus ticket into in-memory map to prove consume_ticket never consults it in staging
+        forged = security.create_access_token({"ticket_id": "smuggled_id", "token_type": "ws_ticket", "sub": str(self.user_a.id)})
+        staging_manager._active_tickets["smuggled_id"] = time.time() + 300
+
+        with patch.object(settings, "ENVIRONMENT", "staging"):
+            with pytest.raises(RuntimeError, match="Staging environment requires shared Redis ticket storage"):
+                staging_manager.issue_ticket(
+                    user_id=str(self.user_a.id),
+                    org_id=str(self.org_a.id),
+                    role="USER"
+                )
+
+            assert staging_manager.consume_ticket(forged) is None
+
+            with patch("ws_manager.ws_ticket_manager", staging_manager):
+                headers = {"Authorization": f"Bearer {self.token_user_a}"}
+                res = client.post("/api/v1/auth/ws-ticket", headers=headers)
+                assert res.status_code == 503
+                assert "Distributed session storage unavailable in staging" in res.json()["detail"]
+
+                with pytest.raises(WebSocketDisconnect) as excinfo:
+                    with client.websocket_connect(f"/ws?ticket={forged}"):
+                        pass
+                assert excinfo.value.code == 1008
+
+    def test_12_staging_fails_closed_when_redis_times_out(self):
+        """Checkpoint 1.5 Task 1: Redis timeout on set/delete must fail closed in staging."""
+        from unittest.mock import patch
+        from config import settings
+
+        class TimeoutRedisAdapter:
+            def set(self, key, val, ex=None):
+                raise TimeoutError("Redis socket read timed out")
+            def delete(self, key):
+                raise TimeoutError("Redis socket read timed out")
+
+        timeout_mgr = WebSocketTicketManager(redis_client=TimeoutRedisAdapter())
+        token_with_ticket_claim = security.create_access_token(
+            {"ticket_id": "timeout_tid", "token_type": "ws_ticket", "sub": str(self.user_a.id), "user_id": str(self.user_a.id)}
+        )
+
+        with patch.object(settings, "ENVIRONMENT", "staging"):
+            with pytest.raises(RuntimeError, match="Failed to persist distributed WebSocket ticket"):
+                timeout_mgr.issue_ticket(user_id=str(self.user_a.id), org_id=str(self.org_a.id), role="USER")
+
+            assert timeout_mgr.consume_ticket(token_with_ticket_claim) is None
+
+            with patch("ws_manager.ws_ticket_manager", timeout_mgr):
+                res = client.post("/api/v1/auth/ws-ticket", headers={"Authorization": f"Bearer {self.token_user_a}"})
+                assert res.status_code == 503
+
+                with pytest.raises(WebSocketDisconnect) as excinfo:
+                    with client.websocket_connect(f"/ws?ticket={token_with_ticket_claim}"):
+                        pass
+                assert excinfo.value.code == 1008
+
+    def test_13_staging_valid_malformed_expired_and_replayed_tickets(self):
+        """Checkpoint 1.5 Task 1: Valid, malformed, expired, and replayed tickets under staging + Redis."""
+        from unittest.mock import patch
+        from config import settings
+
+        class FakeStagingRedis:
+            def __init__(self):
+                self.store = {}
+            def set(self, key, val, ex=None):
+                self.store[key] = val
+                return True
+            def delete(self, key):
+                return 1 if self.store.pop(key, None) is not None else 0
+
+        mgr = WebSocketTicketManager(redis_client=FakeStagingRedis())
+
+        with patch.object(settings, "ENVIRONMENT", "staging"):
+            with patch("ws_manager.ws_ticket_manager", mgr):
+                # 1. Valid ticket flow via HTTP + /ws
+                res = client.post("/api/v1/auth/ws-ticket", headers={"Authorization": f"Bearer {self.token_user_a}"})
+                assert res.status_code == 200
+                valid_ticket = res.json()["ticket"]
+
+                with client.websocket_connect(f"/ws?ticket={valid_ticket}") as ws:
+                    ws.send_text("PING")
+                    assert ws.receive_text() == "PONG"
+
+                # 2. Replay rejected with 1008
+                with pytest.raises(WebSocketDisconnect) as replay_exc:
+                    with client.websocket_connect(f"/ws?ticket={valid_ticket}"):
+                        pass
+                assert replay_exc.value.code == 1008
+
+                # 3. Malformed ticket rejected cleanly
+                assert mgr.consume_ticket("not-a-jwt-ticket") is None
+                with pytest.raises(WebSocketDisconnect) as bad_exc:
+                    with client.websocket_connect("/ws?ticket=malformed.token.value"):
+                        pass
+                assert bad_exc.value.code == 1008
+
+                # 4. Expired ticket rejected cleanly
+                exp_ticket = mgr.issue_ticket(
+                    user_id=str(self.user_a.id),
+                    org_id=str(self.org_a.id),
+                    role="USER",
+                    ttl_seconds=0.1,
+                )
+                time.sleep(0.2)
+                assert mgr.consume_ticket(exp_ticket) is None
+                with pytest.raises(WebSocketDisconnect) as exp_exc:
+                    with client.websocket_connect(f"/ws?ticket={exp_ticket}"):
+                        pass
+                assert exp_exc.value.code == 1008
+
+    def test_14_development_controlled_fallback_behavior(self):
+        """Checkpoint 1.5 Task 1: Development retains controlled local fallback while still enforcing replay/expiry."""
+        from unittest.mock import patch
+        from config import settings
+
+        dev_mgr = WebSocketTicketManager()
+        dev_mgr._redis_client = None
+        dev_mgr._redis_checked = True
+
+        with patch.object(settings, "ENVIRONMENT", "development"):
+            ticket = dev_mgr.issue_ticket(user_id=str(self.user_a.id), org_id=str(self.org_a.id), role="USER")
+            assert dev_mgr.consume_ticket(ticket) is not None
+            assert dev_mgr.consume_ticket(ticket) is None
+            assert dev_mgr.consume_ticket("malformed.ticket") is None
+
+            exp_ticket = dev_mgr.issue_ticket(user_id=str(self.user_a.id), org_id=str(self.org_a.id), role="USER", ttl_seconds=0.1)
+            time.sleep(0.2)
+            assert dev_mgr.consume_ticket(exp_ticket) is None

@@ -368,6 +368,86 @@ class DistributedRateLimiter:
         self._memory_engine = MemorySlidingWindowEngine()
         self._trusted_proxies = parse_trusted_proxies(getattr(settings, "RATE_LIMIT_TRUSTED_PROXIES", ""))
         self._lua_script_sha = None
+        # Short-lived authoritative DB user/org identity cache: cache_key -> (expires_at, user_id, org_id, status)
+        self._identity_lock = threading.Lock()
+        self._identity_cache: Dict[str, Tuple[float, Optional[str], Optional[str], Optional[str]]] = {}
+
+    def clear_identity_cache(self):
+        """Clears cached user/tenant identity resolutions (primarily for isolated tests)."""
+        with self._identity_lock:
+            self._identity_cache.clear()
+
+    def get_health_status(self) -> Dict[str, Any]:
+        """
+        Inspects live rate-limiter backend connectivity without exposing credentials or URLs.
+        """
+        enabled = getattr(settings, "RATE_LIMIT_ENABLED", True)
+        if not enabled:
+            return {
+                "status": "DISABLED",
+                "enabled": False,
+                "storage_backend": self._storage_backend,
+                "active_engine": "NONE",
+                "redis_configured": bool(self._redis_url),
+                "redis_connected": False,
+                "latency_ms": None,
+                "details": "Global rate limiting is disabled via configuration"
+            }
+
+        if self._storage_backend == "MEMORY":
+            return {
+                "status": "MEMORY_ONLY",
+                "enabled": True,
+                "storage_backend": "MEMORY",
+                "active_engine": "MEMORY",
+                "redis_configured": False,
+                "redis_connected": False,
+                "latency_ms": None,
+                "details": "Using in-memory sliding-window engine (non-distributed)"
+            }
+
+        r = self._get_redis()
+        if r is not None:
+            try:
+                t0 = time.time()
+                pong = bool(r.ping())
+                latency = round((time.time() - t0) * 1000, 2)
+                return {
+                    "status": "HEALTHY" if pong else "DEGRADED",
+                    "enabled": True,
+                    "storage_backend": self._storage_backend,
+                    "active_engine": "REDIS",
+                    "redis_configured": True,
+                    "redis_connected": pong,
+                    "latency_ms": latency,
+                    "details": "Distributed Redis Lua rate-limiter operational"
+                }
+            except Exception as e:
+                self._redis_client = None
+                self._redis_checked = False
+                return {
+                    "status": "UNAVAILABLE",
+                    "enabled": True,
+                    "storage_backend": self._storage_backend,
+                    "active_engine": "FAIL_CLOSED_AUTH",
+                    "redis_configured": bool(self._redis_url),
+                    "redis_connected": False,
+                    "latency_ms": None,
+                    "error_type": type(e).__name__,
+                    "details": "Rate-limiter Redis connection failed; sensitive auth endpoints fail closed"
+                }
+
+        is_strict = getattr(settings, "ENVIRONMENT", "production").lower() in ("production", "staging")
+        return {
+            "status": "UNAVAILABLE" if (self._redis_url or is_strict) else "MEMORY_FALLBACK",
+            "enabled": True,
+            "storage_backend": self._storage_backend,
+            "active_engine": "FAIL_CLOSED_AUTH" if is_strict else "MEMORY",
+            "redis_configured": bool(self._redis_url),
+            "redis_connected": False,
+            "latency_ms": None,
+            "details": "Redis rate-limiter unavailable" if (self._redis_url or is_strict) else "Using local memory fallback"
+        }
 
     def _get_redis(self):
         if self._storage_backend == "MEMORY":
@@ -466,9 +546,9 @@ class DistributedRateLimiter:
                     )
 
         # Fallback to Memory Engine (Dev/Test/Offline)
-        # In strict production mode, if Redis is unavailable and fail_policy is closed:
-        is_production = getattr(settings, "ENVIRONMENT", "production").lower() == "production"
-        if is_production and fail_policy == "closed":
+        # In strict production/staging mode, if Redis is unavailable and fail_policy is closed:
+        is_strict_cloud = getattr(settings, "ENVIRONMENT", "production").lower() in ("production", "staging")
+        if is_strict_cloud and self._storage_backend != "MEMORY" and fail_policy == "closed":
             return RateLimitResult(
                 allowed=False,
                 limit=max_requests,
@@ -498,9 +578,75 @@ class DistributedRateLimiter:
             degraded=True
         )
 
+    def _resolve_db_user_identity(
+        self,
+        subject: str,
+        email: Optional[str] = None,
+        email_verified: bool = False,
+        match_auth_user_id: bool = False
+    ) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
+        """
+        Resolves authoritative (found_in_db, user_id, org_id, status) from AGENTGUARD's database
+        with a short TTL cache so middleware never trusts client-mutable metadata claims.
+        """
+        cache_key = f"{'sb' if match_auth_user_id else 'loc'}:{subject}:{(email or '').lower() if email_verified else ''}"
+        now = time.time()
+        with self._identity_lock:
+            cached = self._identity_cache.get(cache_key)
+            if cached and cached[0] > now:
+                return True, cached[1], cached[2], cached[3]
+
+        try:
+            from database import SessionLocal
+            import models
+            db = SessionLocal()
+            try:
+                user = None
+                if match_auth_user_id:
+                    user = db.query(models.User).filter(
+                        (models.User.auth_user_id == subject) | (models.User.id == subject)
+                    ).first()
+                    if not user and email and email_verified:
+                        from sqlalchemy import func
+                        candidate = db.query(models.User).filter(
+                            (models.User.email == email) | (func.lower(models.User.email) == email.lower().strip())
+                        ).first()
+                        # Only match unlinked account via verified email
+                        if candidate and not getattr(candidate, "auth_user_id", None):
+                            user = candidate
+                else:
+                    user = db.query(models.User).filter(models.User.id == subject).first()
+
+                if not user:
+                    return False, None, None, None
+
+                uid = str(user.id)
+                oid = str(user.org_id) if getattr(user, "org_id", None) else None
+                ustatus = str(getattr(user, "status", "ACTIVE"))
+
+                with self._identity_lock:
+                    if len(self._identity_cache) >= 4096:
+                        self._identity_cache.clear()
+                    self._identity_cache[cache_key] = (now + 60.0, uid, oid, ustatus)
+
+                return True, uid, oid, ustatus
+            finally:
+                db.close()
+        except Exception:
+            return False, None, None, None
+
+    @staticmethod
+    def _validate_org_claim(raw_org: Any) -> Optional[str]:
+        if raw_org is None:
+            return None
+        val = str(raw_org).strip()
+        if not val or len(val) > 128 or val.lower() in ("none", "null", "undefined"):
+            return None
+        return val
+
     def extract_caller_identity(self, request: Request) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
         """
-        Extracts credentials from request without trusting unverified spoofed claims:
+        Extracts credentials from request without trusting unverified or client-editable claims:
         Returns (auth_type, actor_id, org_id, api_key_hash)
         auth_type: 'API_KEY' | 'JWT' | 'ANONYMOUS'
         """
@@ -528,16 +674,32 @@ class DistributedRateLimiter:
                         token,
                         settings.SECRET_KEY,
                         algorithms=[settings.ALGORITHM],
-                        options={"verify_exp": True}
+                        options={"verify_exp": True, "require_exp": True}
                     )
+                    tok_type = payload.get("token_type") or payload.get("type")
+                    # Reject single-purpose non-session tickets immediately
+                    if tok_type == "ws_ticket" or payload.get("ticket_id") or payload.get("purpose") == "password_reset":
+                        return "ANONYMOUS", None, None, None
+
                     user_id = payload.get("sub")
-                    org_id = payload.get("org_id") or payload.get("tenant_id")
                     if user_id:
-                        return "JWT", str(user_id), str(org_id) if org_id else None, None
+                        sub_str = str(user_id)
+                        claim_org = self._validate_org_claim(payload.get("org_id") or payload.get("tenant_id"))
+                        if tok_type == "machine":
+                            return "JWT", sub_str, claim_org, None
+
+                        found, db_uid, db_org, db_status = self._resolve_db_user_identity(sub_str, match_auth_user_id=False)
+                        if found:
+                            if db_status != "ACTIVE":
+                                return "ANONYMOUS", None, None, None
+                            return "JWT", db_uid, db_org, None
+                        return "JWT", sub_str, claim_org, None
                 except JWTError:
                     pass
 
-                # Try 2: Supabase Auth JWT signature verification (ADV-07)
+                # Try 2: Supabase Auth JWT signature verification (ADV-07 + Pre-Staging Trust Fix)
+                # Strictly enforces HS256, verified 'authenticated' audience, mandatory exp,
+                # authoritative database lookup for org_id, and NEVER reads client-editable user_metadata.
                 supabase_secret = getattr(settings, "SUPABASE_JWT_SECRET", None)
                 if supabase_secret:
                     try:
@@ -545,21 +707,40 @@ class DistributedRateLimiter:
                             token,
                             supabase_secret,
                             algorithms=["HS256"],
-                            options={"verify_exp": True, "verify_aud": False}
+                            audience="authenticated",
+                            options={"verify_exp": True, "require_exp": True, "verify_aud": True}
                         )
-                        user_id = payload.get("sub") or payload.get("id")
-                        org_id = payload.get("org_id")
-                        if not org_id:
-                            app_meta = payload.get("app_metadata", {})
-                            if isinstance(app_meta, dict):
-                                org_id = app_meta.get("org_id") or app_meta.get("tenant_id")
-                        if not org_id:
-                            user_meta = payload.get("user_metadata", {})
-                            if isinstance(user_meta, dict):
-                                org_id = user_meta.get("org_id") or user_meta.get("tenant_id")
+                        if payload.get("role") == "anon":
+                            return "ANONYMOUS", None, None, None
 
-                        if user_id:
-                            return "JWT", str(user_id), str(org_id) if org_id else None, None
+                        sub_claim = payload.get("sub")
+                        if not sub_claim:
+                            return "ANONYMOUS", None, None, None
+
+                        sub_str = str(sub_claim)
+                        email = payload.get("email")
+                        email_verified = payload.get("email_verified") is True
+
+                        # Authoritative DB lookup takes absolute precedence over JWT metadata
+                        found, db_uid, db_org, db_status = self._resolve_db_user_identity(
+                            sub_str,
+                            email=email,
+                            email_verified=email_verified,
+                            match_auth_user_id=True
+                        )
+                        if found:
+                            if db_status != "ACTIVE":
+                                return "ANONYMOUS", None, None, None
+                            return "JWT", db_uid, db_org, None
+
+                        # Fallback when user has no DB profile yet: strictly read server-controlled app_metadata only.
+                        # NEVER trust user_metadata or unverified top-level org claims.
+                        app_meta = payload.get("app_metadata", {})
+                        app_org = None
+                        if isinstance(app_meta, dict):
+                            app_org = self._validate_org_claim(app_meta.get("org_id") or app_meta.get("tenant_id"))
+
+                        return "JWT", sub_str, app_org, None
                     except JWTError:
                         pass
 
@@ -690,8 +871,9 @@ class DistributedRateLimiter:
                         }
                     )
 
-                # Tenant fair-use bucket
-                effective_org = org_id or actor_id
+                # Tenant fair-use bucket: isolate unassigned callers into a solo namespace
+                # so they cannot share or consume an organization's AI quota.
+                effective_org = org_id if org_id else f"unassigned:{actor_id}"
                 tenant_key = self._make_key("org", effective_org, "ai", window)
                 tenant_res = self.check_rate_limit(tenant_key, max_requests=tenant_limit, window_seconds=window, fail_policy="open", scope="AI_TENANT")
                 if not tenant_res.allowed:

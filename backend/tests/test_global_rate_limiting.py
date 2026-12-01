@@ -14,6 +14,7 @@ Covers:
 - Multi-tenant isolation (Org A vs Org B quotas, AI tenant limits)
 """
 
+import os
 import time
 import uuid
 import datetime
@@ -704,4 +705,427 @@ class TestAdversarialRemediations:
             assert auth_type == "JWT"
             assert actor_id == sub_id
             assert org_id == expected_org
+
+
+# =============================================================================
+# 9. Pre-Staging Tenant Identity Trust, Production Fallback & Readiness Checks
+# =============================================================================
+
+class TestPreStagingSecurityAndTrustRemediations:
+    def _make_supa_token(self, secret: str, payload: dict, exp_delta_seconds: int = 3600, include_exp: bool = True) -> str:
+        from jose import jwt
+        claims = dict(payload)
+        if include_exp:
+            claims["exp"] = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=exp_delta_seconds)
+        return jwt.encode(claims, secret, algorithm="HS256")
+
+    def test_29_user_metadata_org_id_spoofing_rejected(self):
+        """Client-editable user_metadata.org_id and untrusted top-level org_id in Supabase JWT are never trusted."""
+        supabase_secret = "test-supabase-jwt-secret-audit-key-32ch"
+        sub_id = f"sb-attacker-{uuid.uuid4().hex[:8]}"
+        victim_org = "org-victim-9999"
+
+        token = self._make_supa_token(
+            supabase_secret,
+            {
+                "sub": sub_id,
+                "aud": "authenticated",
+                "role": "authenticated",
+                "org_id": victim_org,
+                "user_metadata": {"org_id": victim_org, "tenant_id": victim_org},
+            },
+        )
+        req = MagicMock(spec=Request)
+        req.headers = {"authorization": f"Bearer {token}"}
+
+        rate_limiter.clear_identity_cache()
+        with patch.object(settings, "SUPABASE_JWT_SECRET", supabase_secret):
+            auth_type, actor_id, org_id, _ = rate_limiter.extract_caller_identity(req)
+            assert auth_type == "JWT"
+            assert actor_id == sub_id
+            assert org_id is None
+
+    def test_30_conflicting_app_metadata_and_user_metadata_prefers_app_metadata(self):
+        """When DB profile is absent, server-controlled app_metadata wins and user_metadata is ignored."""
+        supabase_secret = "test-supabase-jwt-secret-audit-key-32ch"
+        sub_id = f"sb-user-{uuid.uuid4().hex[:8]}"
+
+        token = self._make_supa_token(
+            supabase_secret,
+            {
+                "sub": sub_id,
+                "aud": "authenticated",
+                "role": "authenticated",
+                "app_metadata": {"org_id": "org-authoritative-111"},
+                "user_metadata": {"org_id": "org-spoofed-222"},
+            },
+        )
+        req = MagicMock(spec=Request)
+        req.headers = {"authorization": f"Bearer {token}"}
+
+        rate_limiter.clear_identity_cache()
+        with patch.object(settings, "SUPABASE_JWT_SECRET", supabase_secret):
+            auth_type, actor_id, org_id, _ = rate_limiter.extract_caller_identity(req)
+            assert auth_type == "JWT"
+            assert actor_id == sub_id
+            assert org_id == "org-authoritative-111"
+
+    def test_31_authoritative_db_lookup_overrides_missing_and_stale_claims(self):
+        """Validated DB user.org_id resolves tenant identity when Supabase JWT lacks app_metadata or has stale claims."""
+        supabase_secret = "test-supabase-jwt-secret-audit-key-32ch"
+        db = SessionLocal()
+        auth_uid = f"sb-uid-{uuid.uuid4().hex}"
+        org_real = models.Organization(name=f"DB Authoritative Org {uuid.uuid4().hex[:6]}", slug=f"db-auth-{uuid.uuid4().hex[:6]}", status="ACTIVE")
+        db.add(org_real)
+        db.commit()
+
+        user = models.User(
+            org_id=org_real.id,
+            auth_user_id=auth_uid,
+            email=f"db_trust_{uuid.uuid4().hex[:6]}@example.com",
+            full_name="DB Trust User",
+            role="USER",
+            status="ACTIVE",
+        )
+        db.add(user)
+        db.commit()
+
+        try:
+            # Case A: No org metadata in Supabase JWT at all (matches real GoTrue issuance)
+            tok_no_claims = self._make_supa_token(
+                supabase_secret,
+                {"sub": auth_uid, "aud": "authenticated", "role": "authenticated", "email": user.email},
+            )
+            req_a = MagicMock(spec=Request)
+            req_a.headers = {"authorization": f"Bearer {tok_no_claims}"}
+
+            # Case B: Conflicting stale app_metadata AND spoofed user_metadata
+            tok_conflict = self._make_supa_token(
+                supabase_secret,
+                {
+                    "sub": auth_uid,
+                    "aud": "authenticated",
+                    "role": "authenticated",
+                    "app_metadata": {"org_id": "org-stale-999"},
+                    "user_metadata": {"org_id": "org-evil-888"},
+                },
+            )
+            req_b = MagicMock(spec=Request)
+            req_b.headers = {"authorization": f"Bearer {tok_conflict}"}
+
+            rate_limiter.clear_identity_cache()
+            with patch.object(settings, "SUPABASE_JWT_SECRET", supabase_secret):
+                auth_type, actor_id, org_id, _ = rate_limiter.extract_caller_identity(req_a)
+                assert auth_type == "JWT"
+                assert actor_id == str(user.id)
+                assert org_id == str(org_real.id)
+
+                rate_limiter.clear_identity_cache()
+                auth_type_b, actor_id_b, org_id_b, _ = rate_limiter.extract_caller_identity(req_b)
+                assert auth_type_b == "JWT"
+                assert actor_id_b == str(user.id)
+                assert org_id_b == str(org_real.id)
+        finally:
+            rate_limiter.clear_identity_cache()
+            db.query(models.User).filter(models.User.id == user.id).delete()
+            db.query(models.Organization).filter(models.Organization.id == org_real.id).delete()
+            db.commit()
+            db.close()
+
+    def test_32_cross_tenant_ai_quota_spoof_cannot_exhaust_victim_org(self):
+        """Spoofing victim org_id in user_metadata neither exhausts victim AI quota nor bypasses caller limit."""
+        supabase_secret = "test-supabase-jwt-secret-audit-key-32ch"
+        limiter = DistributedRateLimiter(storage_backend="MEMORY")
+        victim_org = f"org-victim-{uuid.uuid4().hex[:8]}"
+
+        # Victim requests authenticated via valid token belonging to victim_org
+        victim_tok = security.create_access_token("victim-user-1", additional_claims={"org_id": victim_org})
+        # Attacker sends Supabase JWT with spoofed user_metadata targeting victim_org
+        attacker_tok = self._make_supa_token(
+            supabase_secret,
+            {
+                "sub": f"sb-attacker-{uuid.uuid4().hex[:8]}",
+                "aud": "authenticated",
+                "role": "authenticated",
+                "user_metadata": {"org_id": victim_org},
+            },
+        )
+
+        req_attacker = MagicMock(spec=Request)
+        req_attacker.url = MagicMock()
+        req_attacker.url.path = "/api/v1/ai/chat"
+        req_attacker.client = MagicMock()
+        req_attacker.client.host = "198.51.100.21"
+        req_attacker.headers = {"authorization": f"Bearer {attacker_tok}"}
+
+        req_victim = MagicMock(spec=Request)
+        req_victim.url = MagicMock()
+        req_victim.url.path = "/api/v1/ai/chat"
+        req_victim.client = MagicMock()
+        req_victim.client.host = "198.51.100.22"
+        req_victim.headers = {"authorization": f"Bearer {victim_tok}"}
+
+        with patch.object(settings, "SUPABASE_JWT_SECRET", supabase_secret):
+            # Attacker fires 20 requests (exhausts caller user quota cleanly in unassigned solo namespace)
+            for _ in range(20):
+                d_att = limiter.evaluate_request(req_attacker)
+                assert d_att.allowed is True
+            d_att_blocked = limiter.evaluate_request(req_attacker)
+            assert d_att_blocked.allowed is False
+            assert d_att_blocked.scope == "AI_USER"
+
+            # Victim organization's AI quota remains completely untouched (remaining == 19)
+            d_vic = limiter.evaluate_request(req_victim)
+            assert d_vic.allowed is True
+            assert d_vic.remaining == 19
+
+    def test_33_missing_org_id_uses_isolated_unassigned_bucket_not_tenant_bucket(self):
+        """A user without org_id is assigned an isolated unassigned namespace and cannot collide with org keys."""
+        limiter = DistributedRateLimiter(storage_backend="MEMORY")
+        solo_uid = f"user-solo-{uuid.uuid4().hex[:8]}"
+        tok = security.create_access_token(solo_uid, additional_claims=None)
+
+        req = MagicMock(spec=Request)
+        req.url = MagicMock()
+        req.url.path = "/api/v1/ai/chat"
+        req.client = MagicMock()
+        req.client.host = "192.0.2.15"
+        req.headers = {"authorization": f"Bearer {tok}"}
+
+        dec = limiter.evaluate_request(req)
+        assert dec.allowed is True
+        expected_unassigned_key = limiter._make_key("org", f"unassigned:{solo_uid}", "ai", 60)
+        assert expected_unassigned_key in limiter._memory_engine._store
+        colliding_org_key = limiter._make_key("org", solo_uid, "ai", 60)
+        assert colliding_org_key not in limiter._memory_engine._store
+
+    def test_34_jwt_hardening_expired_missing_exp_alg_none_wrong_aud_tickets_rejected(self):
+        """Invalid, expired, missing-exp, alg=none, wrong-aud, anon-role, and ws/reset tickets downgrade to ANONYMOUS."""
+        from jose import jwt
+        supabase_secret = "test-supabase-jwt-secret-audit-key-32ch"
+
+        bad_tokens = [
+            "not.a.jwt",
+            # Expired Supabase token
+            self._make_supa_token(supabase_secret, {"sub": "u1", "aud": "authenticated"}, exp_delta_seconds=-10),
+            # Supabase token missing required exp claim
+            self._make_supa_token(supabase_secret, {"sub": "u1", "aud": "authenticated"}, include_exp=False),
+            # Local token missing required exp claim
+            jwt.encode({"sub": "u1", "org_id": "o1"}, settings.SECRET_KEY, algorithm=settings.ALGORITHM),
+            # Wrong audience on Supabase token
+            self._make_supa_token(supabase_secret, {"sub": "u1", "aud": "wrong_aud"}),
+            # Role anon on Supabase token
+            self._make_supa_token(supabase_secret, {"sub": "u1", "aud": "authenticated", "role": "anon"}),
+            # alg=none confusion attack
+            "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhdHRhY2tlciIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJleHAiOjIwMDAwMDAwMDB9.",
+            # WebSocket single-use ticket replayed as Bearer token
+            jwt.encode(
+                {"sub": "u1", "token_type": "ws_ticket", "ticket_id": "t-123", "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)},
+                settings.SECRET_KEY,
+                algorithm=settings.ALGORITHM,
+            ),
+            # Password reset ticket replayed as Bearer token
+            jwt.encode(
+                {"sub": "u1", "purpose": "password_reset", "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)},
+                settings.SECRET_KEY,
+                algorithm=settings.ALGORITHM,
+            ),
+        ]
+
+        with patch.object(settings, "SUPABASE_JWT_SECRET", supabase_secret):
+            for bad_tok in bad_tokens:
+                req = MagicMock(spec=Request)
+                req.headers = {"authorization": f"Bearer {bad_tok}"}
+                auth_type, actor_id, org_id, _ = rate_limiter.extract_caller_identity(req)
+                assert auth_type == "ANONYMOUS", f"Expected ANONYMOUS for bad token: {bad_tok[:30]}"
+                assert actor_id is None
+                assert org_id is None
+
+    def test_35_suspended_user_downgraded_to_anonymous_for_rate_limit(self):
+        """A suspended DB user cannot consume authenticated or tenant rate-limit buckets."""
+        supabase_secret = "test-supabase-jwt-secret-audit-key-32ch"
+        db = SessionLocal()
+        auth_uid = f"sb-susp-{uuid.uuid4().hex}"
+        org = models.Organization(name=f"Susp Org {uuid.uuid4().hex[:6]}", slug=f"susp-org-{uuid.uuid4().hex[:6]}", status="ACTIVE")
+        db.add(org)
+        db.commit()
+
+        user = models.User(
+            org_id=org.id,
+            auth_user_id=auth_uid,
+            email=f"susp_{uuid.uuid4().hex[:6]}@example.com",
+            full_name="Suspended User",
+            role="USER",
+            status="SUSPENDED",
+        )
+        db.add(user)
+        db.commit()
+
+        try:
+            tok = self._make_supa_token(
+                supabase_secret,
+                {"sub": auth_uid, "aud": "authenticated", "role": "authenticated", "app_metadata": {"org_id": str(org.id)}},
+            )
+            req = MagicMock(spec=Request)
+            req.headers = {"authorization": f"Bearer {tok}"}
+
+            rate_limiter.clear_identity_cache()
+            with patch.object(settings, "SUPABASE_JWT_SECRET", supabase_secret):
+                auth_type, actor_id, org_id, _ = rate_limiter.extract_caller_identity(req)
+                assert auth_type == "ANONYMOUS"
+                assert actor_id is None
+                assert org_id is None
+        finally:
+            rate_limiter.clear_identity_cache()
+            db.query(models.User).filter(models.User.id == user.id).delete()
+            db.query(models.Organization).filter(models.Organization.id == org.id).delete()
+            db.commit()
+            db.close()
+
+    def test_36_staging_config_blocks_missing_and_production_supabase_fallbacks(self):
+        """Task 2: Staging fails closed when SUPABASE_URL, keys, DATABASE_URL, or SECRET_KEY are missing or point to prod."""
+        from config import Settings
+
+        valid_staging_env = {
+            "ENVIRONMENT": "staging",
+            "SECRET_KEY": "a" * 64,
+            "DATABASE_URL": "postgresql://postgres:stagingpw@db.stagingref001.supabase.co:5432/postgres",
+            "SUPABASE_URL": "https://stagingref001.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_staging_isolated_key",
+            "SUPABASE_JWT_SECRET": "staging-jwt-secret-minimum-32-chars",
+        }
+
+        # 1. Valid staging config succeeds cleanly and excludes prod CORS/Host defaults
+        with patch.dict(os.environ, valid_staging_env, clear=True):
+            s = Settings()
+            assert s.ENVIRONMENT == "staging"
+            assert s.SUPABASE_URL == "https://stagingref001.supabase.co"
+            assert "https://agentguard.vercel.app" not in s.CORS_ORIGINS
+            assert "agentguard-backend.onrender.com" not in s.TRUSTED_HOSTS
+
+        # 2. Missing SUPABASE_URL fails closed
+        bad_missing_url = dict(valid_staging_env)
+        bad_missing_url.pop("SUPABASE_URL")
+        with patch.dict(os.environ, bad_missing_url, clear=True):
+            with pytest.raises(RuntimeError, match="Staging Isolation Error"):
+                Settings()
+
+        # 3. Production SUPABASE_URL fails closed in staging
+        bad_prod_url = dict(valid_staging_env, SUPABASE_URL="https://xjragvyzlailmtfwjfnm.supabase.co")
+        with patch.dict(os.environ, bad_prod_url, clear=True):
+            with pytest.raises(RuntimeError, match="Staging Isolation Error"):
+                Settings()
+
+        # 4. Production SUPABASE_PUBLISHABLE_KEY fails closed in staging
+        bad_prod_key = dict(valid_staging_env, SUPABASE_PUBLISHABLE_KEY="sb_publishable_ShxAT_hZy_0hMbhdceiw0A_7zB8Xjmq")
+        with patch.dict(os.environ, bad_prod_key, clear=True):
+            with pytest.raises(RuntimeError, match="Staging Isolation Error"):
+                Settings()
+
+        # 5. Production DATABASE_URL ref fails closed in staging
+        bad_prod_db = dict(valid_staging_env, DATABASE_URL="postgresql://postgres:pw@db.xjragvyzlailmtfwjfnm.supabase.co:5432/postgres")
+        with patch.dict(os.environ, bad_prod_db, clear=True):
+            with pytest.raises(RuntimeError, match="Staging Isolation Error"):
+                Settings()
+
+        # 6. Weak/dev SECRET_KEY fails closed in staging
+        bad_secret = dict(valid_staging_env, SECRET_KEY="short")
+        with patch.dict(os.environ, bad_secret, clear=True):
+            with pytest.raises(RuntimeError, match="Security Error"):
+                Settings()
+
+    def test_37_production_config_preserved_with_explicit_settings(self):
+        """Task 2: Explicit production configuration works without breaking existing production guarantees."""
+        from config import Settings
+
+        valid_prod_env = {
+            "ENVIRONMENT": "production",
+            "SECRET_KEY": "b" * 64,
+            "DATABASE_URL": "postgresql://postgres:prodpw@db.xjragvyzlailmtfwjfnm.supabase.co:5432/postgres",
+            "SUPABASE_URL": "https://xjragvyzlailmtfwjfnm.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_ShxAT_hZy_0hMbhdceiw0A_7zB8Xjmq",
+            "SUPABASE_JWT_SECRET": "prod-jwt-secret-32chars-minimum",
+        }
+        with patch.dict(os.environ, valid_prod_env, clear=True):
+            s = Settings()
+            assert s.ENVIRONMENT == "production"
+            assert s.ALLOW_LOCAL_LOGIN is False
+            assert s.AUTO_BOOTSTRAP_DB is False
+
+    def test_38_deps_and_supabase_admin_block_production_fallback_in_staging(self):
+        """Task 2: deps.verify_supabase_token and SupabaseAdminClient fail closed when staging hits prod Supabase."""
+        from core.deps import verify_supabase_token, _supabase_token_cache
+        from core.supabase_admin import SupabaseAdminClient
+
+        _supabase_token_cache.clear()
+        with patch.object(settings, "ENVIRONMENT", "staging"):
+            with patch.object(settings, "SUPABASE_JWT_SECRET", ""):
+                with patch.object(settings, "SUPABASE_URL", "https://xjragvyzlailmtfwjfnm.supabase.co"):
+                    with patch("urllib.request.urlopen") as mock_urlopen:
+                        res = verify_supabase_token("some.fake.supabase.token")
+                        assert res is None
+                        mock_urlopen.assert_not_called()
+
+        with patch.dict(os.environ, {"ENVIRONMENT": "staging", "SUPABASE_URL": ""}, clear=False):
+            with pytest.raises(RuntimeError, match="Staging Isolation Error"):
+                SupabaseAdminClient()
+
+        with patch.dict(os.environ, {"ENVIRONMENT": "staging", "SUPABASE_URL": "https://xjragvyzlailmtfwjfnm.supabase.co"}, clear=False):
+            with pytest.raises(RuntimeError, match="Staging Isolation Error"):
+                SupabaseAdminClient()
+
+    def test_39_staging_fail_closed_when_redis_unavailable_and_storage_not_memory(self):
+        """Task 2/3: In ENVIRONMENT=staging without MEMORY storage backend, missing Redis fails closed on auth routes."""
+        rl = DistributedRateLimiter(storage_backend="AUTO")
+        with patch.object(settings, "ENVIRONMENT", "staging"):
+            res = rl.check_rate_limit("test_staging_auth", max_requests=5, window_seconds=60, fail_policy="closed", scope="AUTH")
+            assert res.allowed is False
+            assert res.is_service_unavailable is True
+
+    def test_40_readiness_and_system_health_endpoints(self):
+        """Task 3: /health/ready stays DB-only; /api/system/health & /api/system/readiness inspect Redis & rate_limiter cleanly."""
+        db = SessionLocal()
+        org = models.Organization(name=f"Health Org {uuid.uuid4().hex[:6]}", slug=f"health-org-{uuid.uuid4().hex[:6]}", status="ACTIVE")
+        db.add(org)
+        db.commit()
+        user = models.User(
+            org_id=org.id,
+            email=f"health_u_{uuid.uuid4().hex[:6]}@example.com",
+            full_name="Health Check User",
+            role="ADMIN",
+            status="ACTIVE",
+        )
+        db.add(user)
+        db.commit()
+
+        try:
+            tok = security.create_access_token(str(user.id), email=str(user.email), role="ADMIN", additional_claims={"org_id": str(org.id)})
+
+            # 1. /health/ready stays DB-only
+            r_lb = client.get("/health/ready")
+            assert r_lb.status_code == 200
+            assert r_lb.json()["database"] == "CONNECTED"
+
+            # 2. /api/system/health exposes rate_limiter status with zero secrets
+            r_sys = client.get("/api/system/health", headers={"Authorization": f"Bearer {tok}"})
+            assert r_sys.status_code == 200
+            subsystems = r_sys.json()["subsystems"]
+            assert "rate_limiter" in subsystems
+            assert "active_engine" in subsystems["rate_limiter"]
+            assert "password" not in r_sys.text.lower()
+            assert "secret_key" not in r_sys.text.lower()
+
+            # 3. /api/system/readiness enforces deep readiness check
+            with patch.object(settings, "ENVIRONMENT", "staging"):
+                r_deep_fail = client.get("/api/system/readiness", headers={"Authorization": f"Bearer {tok}"})
+                assert r_deep_fail.status_code == 503
+                body_fail = r_deep_fail.json()
+                assert body_fail["status"] == "NOT_READY"
+                assert body_fail["checks"]["database"] == "CONNECTED"
+        finally:
+            db.query(models.User).filter(models.User.id == user.id).delete()
+            db.query(models.Organization).filter(models.Organization.id == org.id).delete()
+            db.commit()
+            db.close()
+
 

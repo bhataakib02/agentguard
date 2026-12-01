@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { fetchApi } from "@/lib/api";
+import { fetchApi, getBaseApiUrl } from "@/lib/api";
 import {
   FileText,
   Download,
@@ -90,7 +90,7 @@ export default function ReportCenterPage() {
 
   const handleDownloadReport = (reportId: string, filename: string) => {
     const token = localStorage.getItem("agentguard_token") || localStorage.getItem("token");
-    const baseUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api").replace(/\/+$/, "");
+    const baseUrl = getBaseApiUrl();
     const downloadUrl = `${baseUrl}/reports/download/${reportId}`;
     
     // Trigger download

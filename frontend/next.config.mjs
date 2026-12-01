@@ -1,4 +1,8 @@
 /** @type {import('next').NextConfig} */
+import { validateStagingFrontendEnv } from "./src/lib/staging-guard.mjs";
+
+validateStagingFrontendEnv(process.env);
+
 const nextConfig = {
   reactStrictMode: true,
   async rewrites() {

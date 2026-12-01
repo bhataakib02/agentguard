@@ -5,6 +5,7 @@ automatic organization license tier provisioning, and truthful gateway status in
 """
 
 import os
+import time
 import hmac
 import hashlib
 import json
@@ -161,14 +162,121 @@ def create_checkout_session(
     )
 
 
+def _is_billing_verification_mandatory(webhook_secret: str) -> bool:
+    """Requires strict webhook signature verification in production, staging, or when enabled."""
+    env_name = getattr(settings, "ENVIRONMENT", "production").lower()
+    is_strict_cloud = env_name in ("production", "staging")
+    return (
+        is_strict_cloud
+        or bool(webhook_secret)
+        or os.getenv("BILLING_WEBHOOK_VERIFICATION_MANDATORY", "false").lower() in ("true", "1")
+    )
+
+
+def _verify_stripe_signature(
+    payload_bytes: bytes,
+    stripe_signature: Optional[str],
+    webhook_secret: str,
+    is_mandatory: bool,
+) -> None:
+    """Verifies Stripe HMAC-SHA256 webhook signature and enforces replay timestamp tolerance."""
+    has_header = bool(stripe_signature and stripe_signature.strip())
+    if is_mandatory:
+        if not webhook_secret:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Stripe webhook secret is not configured.")
+        if not has_header:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing or empty Stripe-Signature header.")
+    elif has_header:
+        if not webhook_secret:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Stripe webhook secret is not configured.")
+    else:
+        return
+
+    try:
+        timestamp = ""
+        v1_signatures: List[str] = []
+        for raw_item in (stripe_signature or "").split(","):
+            if "=" not in raw_item:
+                continue
+            key, val = raw_item.split("=", 1)
+            k = key.strip()
+            v = val.strip()
+            if k == "t" and not timestamp:
+                timestamp = v
+            elif k == "v1" and v:
+                v1_signatures.append(v)
+
+        if not timestamp or not v1_signatures:
+            raise ValueError("Missing timestamp (t) or signature (v1) in Stripe-Signature header.")
+
+        signed_payload = f"{timestamp}.".encode("utf-8") + payload_bytes
+        computed_hmac = hmac.new(
+            webhook_secret.encode("utf-8"),
+            signed_payload,
+            hashlib.sha256,
+        ).hexdigest()
+
+        if not any(hmac.compare_digest(sig, computed_hmac) for sig in v1_signatures):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Stripe webhook signature.")
+
+        try:
+            ts_int = int(timestamp)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Stripe webhook timestamp.")
+
+        tolerance = int(os.getenv("STRIPE_WEBHOOK_TOLERANCE_SECONDS", "300"))
+        if abs(time.time() - ts_int) > tolerance:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Expired Stripe webhook timestamp outside replay tolerance window.",
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Stripe signature verification failed: {str(e)}")
+
+
+def _verify_razorpay_signature(
+    payload_bytes: bytes,
+    x_razorpay_signature: Optional[str],
+    webhook_secret: str,
+    is_mandatory: bool,
+) -> None:
+    """Verifies Razorpay HMAC-SHA256 webhook signature without timing leaks."""
+    has_header = bool(x_razorpay_signature and x_razorpay_signature.strip())
+    if is_mandatory:
+        if not webhook_secret:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Razorpay webhook secret is not configured.")
+        if not has_header:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing or empty X-Razorpay-Signature header.")
+    elif has_header:
+        if not webhook_secret:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Razorpay webhook secret is not configured.")
+    else:
+        return
+
+    try:
+        computed = hmac.new(
+            webhook_secret.encode("utf-8"),
+            payload_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest((x_razorpay_signature or "").strip(), computed):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Razorpay webhook signature.")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Razorpay signature verification failed: {str(e)}")
+
+
 def _is_event_already_processed(db: Session, org_id: Any, event_id: Optional[str]) -> bool:
     if not event_id:
         return False
-    recent_audits = db.query(models.AuditLog).filter(
+    audits = db.query(models.AuditLog).filter(
         models.AuditLog.org_id == org_id,
         models.AuditLog.event_type == "LICENSE_PROVISIONED"
-    ).order_by(models.AuditLog.timestamp.desc()).limit(50).all()
-    for a in recent_audits:
+    ).order_by(models.AuditLog.timestamp.desc()).all()
+    for a in audits:
         if a.metadata_json and a.metadata_json.get("event_id") == event_id:
             return True
     return False
@@ -181,61 +289,14 @@ async def stripe_webhook(
     db: Session = Depends(get_db)
 ):
     """
-    Processes inbound Stripe webhook events with HMAC signature verification.
-    Fails closed: in production or when verification is mandatory, missing signing secrets,
-    missing signature headers, or invalid signatures are rejected without mutating billing state.
+    Processes inbound Stripe webhook events with HMAC signature verification and replay checks.
+    Fails closed: in production, staging, or when verification is mandatory, missing signing secrets,
+    missing signature headers, expired timestamps, or invalid signatures are rejected without mutating billing state.
     """
     payload_bytes = await request.body()
     webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
-    is_production = getattr(settings, "ENVIRONMENT", "production").lower() == "production"
-    is_mandatory = is_production or bool(webhook_secret) or os.getenv("BILLING_WEBHOOK_VERIFICATION_MANDATORY", "false").lower() in ("true", "1")
-
-    if is_mandatory:
-        if not webhook_secret:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Stripe webhook secret is not configured.")
-        if not stripe_signature or not stripe_signature.strip():
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing or empty Stripe-Signature header.")
-        try:
-            elements = dict(item.split("=", 1) for item in stripe_signature.split(",") if "=" in item)
-            timestamp = elements.get("t", "")
-            signature = elements.get("v1", "")
-            if not timestamp or not signature:
-                raise ValueError("Missing timestamp (t) or signature (v1) in Stripe-Signature header.")
-
-            signed_payload = f"{timestamp}.".encode("utf-8") + payload_bytes
-            computed_hmac = hmac.new(
-                webhook_secret.encode("utf-8"),
-                signed_payload,
-                hashlib.sha256
-            ).hexdigest()
-
-            if not hmac.compare_digest(signature, computed_hmac):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Stripe webhook signature.")
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Stripe signature verification failed: {str(e)}")
-    elif stripe_signature and stripe_signature.strip():
-        if not webhook_secret:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Stripe webhook secret is not configured.")
-        try:
-            elements = dict(item.split("=", 1) for item in stripe_signature.split(",") if "=" in item)
-            timestamp = elements.get("t", "")
-            signature = elements.get("v1", "")
-            if not timestamp or not signature:
-                raise ValueError("Missing timestamp (t) or signature (v1) in Stripe-Signature header.")
-            signed_payload = f"{timestamp}.".encode("utf-8") + payload_bytes
-            computed_hmac = hmac.new(
-                webhook_secret.encode("utf-8"),
-                signed_payload,
-                hashlib.sha256
-            ).hexdigest()
-            if not hmac.compare_digest(signature, computed_hmac):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Stripe webhook signature.")
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Stripe signature verification failed: {str(e)}")
+    is_mandatory = _is_billing_verification_mandatory(webhook_secret)
+    _verify_stripe_signature(payload_bytes, stripe_signature, webhook_secret, is_mandatory)
 
     try:
         data = json.loads(payload_bytes.decode("utf-8"))
@@ -277,47 +338,14 @@ async def razorpay_webhook(
     db: Session = Depends(get_db)
 ):
     """
-    Processes inbound Razorpay webhook events with HMAC signature verification.
-    Fails closed: in production or when verification is mandatory, missing signing secrets,
+    Processes inbound Razorpay webhook events with HMAC signature verification and replay checks.
+    Fails closed: in production, staging, or when verification is mandatory, missing signing secrets,
     missing signature headers, or invalid signatures are rejected without mutating billing state.
     """
     payload_bytes = await request.body()
     webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
-    is_production = getattr(settings, "ENVIRONMENT", "production").lower() == "production"
-    is_mandatory = is_production or bool(webhook_secret) or os.getenv("BILLING_WEBHOOK_VERIFICATION_MANDATORY", "false").lower() in ("true", "1")
-
-    if is_mandatory:
-        if not webhook_secret:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Razorpay webhook secret is not configured.")
-        if not x_razorpay_signature or not x_razorpay_signature.strip():
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing or empty X-Razorpay-Signature header.")
-        try:
-            computed = hmac.new(
-                webhook_secret.encode("utf-8"),
-                payload_bytes,
-                hashlib.sha256
-            ).hexdigest()
-            if not hmac.compare_digest(x_razorpay_signature.strip(), computed):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Razorpay webhook signature.")
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Razorpay signature verification failed: {str(e)}")
-    elif x_razorpay_signature and x_razorpay_signature.strip():
-        if not webhook_secret:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Razorpay webhook secret is not configured.")
-        try:
-            computed = hmac.new(
-                webhook_secret.encode("utf-8"),
-                payload_bytes,
-                hashlib.sha256
-            ).hexdigest()
-            if not hmac.compare_digest(x_razorpay_signature.strip(), computed):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Razorpay webhook signature.")
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Razorpay signature verification failed: {str(e)}")
+    is_mandatory = _is_billing_verification_mandatory(webhook_secret)
+    _verify_razorpay_signature(payload_bytes, x_razorpay_signature, webhook_secret, is_mandatory)
 
     try:
         data = json.loads(payload_bytes.decode("utf-8"))

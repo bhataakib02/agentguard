@@ -1,8 +1,35 @@
 
 
-const getBaseApiUrl = () => {
-  const url = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
-  return url.replace(/\/+$/, "");
+import {
+  resolveApiBaseUrl,
+  resolveSiteUrl,
+  resolveWsUrl,
+} from "./staging-guard.mjs";
+
+const getClientEnvSnapshot = () => ({
+  NEXT_PUBLIC_APP_ENV: process.env.NEXT_PUBLIC_APP_ENV,
+  NEXT_PUBLIC_ENVIRONMENT: process.env.NEXT_PUBLIC_ENVIRONMENT,
+  NEXT_PUBLIC_VERCEL_ENV: process.env.NEXT_PUBLIC_VERCEL_ENV,
+  VERCEL_ENV: process.env.VERCEL_ENV,
+  NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
+  NEXT_PUBLIC_WS_URL: process.env.NEXT_PUBLIC_WS_URL,
+  NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,
+});
+
+export const getBaseApiUrl = () => {
+  return resolveApiBaseUrl(getClientEnvSnapshot());
+};
+
+export const getWsUrl = () => {
+  return resolveWsUrl(getClientEnvSnapshot());
+};
+
+export const getSiteUrl = () => {
+  const configured = resolveSiteUrl(getClientEnvSnapshot());
+  if (typeof window !== "undefined" && !process.env.NEXT_PUBLIC_SITE_URL) {
+    return window.location.origin;
+  }
+  return configured;
 };
 
 export async function fetchApi(endpoint: string, options: RequestInit = {}) {
@@ -51,7 +78,7 @@ export class RobustWebSocketClient {
   private onMessageCallback: ((data: any) => void) | null = null;
 
   constructor(onMessage?: (data: any) => void) {
-    const wsHost = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws";
+    const wsHost = getWsUrl();
     this.url = wsHost;
     this.onMessageCallback = onMessage || null;
   }

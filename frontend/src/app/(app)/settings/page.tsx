@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { fetchApi } from "@/lib/api";
+import { fetchApi, getSiteUrl } from "@/lib/api";
 import { useAuth } from "@/lib/useAuth";
 import { supabase } from "@/lib/supabase";
 import StatusBadge from "@/components/ui/StatusBadge";
@@ -173,6 +173,9 @@ export default function SettingsPage() {
       const { error: resendErr } = await supabase.auth.resend({
         type: "signup",
         email: profileData.email,
+        options: {
+          emailRedirectTo: `${getSiteUrl()}/verify-email`,
+        },
       });
 
       if (resendErr) throw new Error(resendErr.message);

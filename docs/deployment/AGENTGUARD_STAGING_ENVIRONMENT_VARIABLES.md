@@ -3,231 +3,257 @@
 **Document ID**: `AG-ENV-STAGING-01`  
 **Classification**: `Restricted / Security & Deployment Baseline`  
 **Release Target**: `AGENTGUARD Isolated Staging Environment`  
-**Target Infrastructure**: `Render (Web Backend, Worker, Beat, Redis) + Vercel (Frontend) + Supabase (PostgreSQL)`  
+**Target Infrastructure**: `Render (Web API, Celery Worker, Celery Beat, KeyValue Redis) + Vercel (Frontend) + Supabase (PostgreSQL & Auth)`  
+**Audit Verified Against Codebase**: `106` backend `os.getenv`/`os.environ` keys + `12` frontend `process.env` references + Render platform variables (`render.staging.yaml`)  
 **Companion Documents**:
-- `docs/deployment/AGENTGUARD_STAGING_INFRASTRUCTURE_PLAN.md`
-- `docs/security/AGENTGUARD_STAGING_RLS_MIGRATION_RUNBOOK.md`
+- `docs/deployment/AGENTGUARD_STAGING_PROVISIONING_PREFLIGHT.md`
+- `docs/security/AGENTGUARD_STAGING_SECURITY_TEST_PLAN.md`
 - `docs/security/AGENTGUARD_GLOBAL_RATE_LIMITING_IMPLEMENTATION_SPEC.md`
 
 ---
 
-## 1. Executive Summary & Strict Change Control Rules
+## 1. Executive Summary & Strict Isolation Rules
 
-This document defines the complete environment variable inventory, classification taxonomy, safe staging reference values, and cryptographic secret-generation procedures required to provision an isolated AGENTGUARD staging environment.
+This document catalogs every environment variable observed directly in `backend/` and `frontend/` source code (`preflight_scan.py` & `git grep`), classified by service, requirement level, sensitivity, safe staging default/value, and secret sourcing/generation rule. Zero unverified or speculative variable names are included.
 
 ### 1.1 Non-Negotiable Isolation Rules
 
-1. **Zero Secret Sharing**: Under no circumstances may any production secret, JWT signing key, database credential, Supabase service-role key, encryption key, or third-party API key be reused in the staging environment.
-2. **Dedicated Cloud Database**: `DATABASE_URL` in staging must connect exclusively to the dedicated staging PostgreSQL instance (e.g., Supabase project `agentguard-staging`). Connecting staging to the production Supabase project (`xjragvyzlailmtfwjfnm`) is strictly prohibited.
-3. **Dedicated Cache & Message Broker**: `REDIS_URL` in staging must connect to a dedicated staging Redis instance (e.g., Render Redis `agentguard-staging-redis`).
-4. **Email Containment**: Real production user emails must never be sent from staging. `EMAIL_PROVIDER` must be set to `MOCK`, `NONE`, or a sandboxed staging inbox provider with controlled destination routing.
-5. **No Production Plaintext Logging**: Secrets must be injected exclusively via Render and Vercel encrypted environment dashboards. Never commit `.env` files into Git.
+1. **Zero Secret Reuse**: Every secret (`SECRET_KEY`, `LOCAL_AES_MASTER_KEY`, `AGENTGUARD_PASSPORT_PRIVATE_KEY`, `DATABASE_URL`, `SUPABASE_JWT_SECRET`, `SUPABASE_SERVICE_ROLE_KEY`, `REDIS_URL`, third-party API keys) must be freshly generated or provisioned exclusively for staging.
+2. **Production Supabase Block**: `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, and `NEXT_PUBLIC_SUPABASE_ANON_KEY` must never reference production project `xjragvyzlailmtfwjfnm` (`backend/config.py`, `backend/core/deps.py`, `backend/core/supabase_admin.py`, `frontend/next.config.mjs`, `frontend/src/lib/supabase.ts` all fail closed when staging flags are active).
+3. **Production Host Block**: Frontend `NEXT_PUBLIC_API_URL` and `BACKEND_API_URL` must never point to `agentguard-backend.onrender.com`.
+4. **Email Containment**: `EMAIL_PROVIDER` defaults in staging blueprint `render.staging.yaml` to `MOCK` (never `BREVO` production live delivery).
+5. **No Tracked `.env` Secrets**: All real credentials are injected strictly via Render and Vercel encrypted dashboards/groups.
 
 ---
 
-## 2. Cryptographic Secret Generation Procedures
+## 2. Independent Cryptographic Secret Generation (Staging Only)
 
-All staging secrets must be generated using cryptographically secure pseudo-random number generators (CSPRNG) prior to injection into the Render and Vercel staging dashboards.
-
-### 2.1 Backend Cryptographic Master Keys
-
-Execute the following commands in an isolated operator shell (PowerShell or Bash) to generate distinct staging secrets:
+Generate fresh values locally in an isolated operator shell before injecting them into Render staging dashboards:
 
 ```bash
-# 1. Generate Application Session & JWT Secret Key (64 hex characters = 256 bits)
-openssl rand -hex 32
-# Output format: a1b2c3d4e5f6... (use for SECRET_KEY)
+# 1. Session & JWT signing secret (64 hex chars = 32 bytes; config.py rejects len < 32)
+python -c "import secrets; print(secrets.token_hex(32))"
+# -> SECRET_KEY
 
-# 2. Generate Local AES-256 GCM Master Key for Tenant Integration Secret Encryption (64 hex chars = 32 raw bytes)
-openssl rand -hex 32
-# Output format: 7f8e9d0c1b2a... (use for LOCAL_AES_MASTER_KEY)
+# 2. Tenant integration AES-256-GCM master key (64 hex chars = 32 bytes raw key)
+python -c "import secrets; print(secrets.token_hex(32))"
+# -> LOCAL_AES_MASTER_KEY
 
-# 3. Generate Ed25519 Private Key for AgentGuard Passport Signature (PEM PKCS8 format)
-openssl genpkey -algorithm ed25519 -out staging_passport_ed25519.pem
-# Convert to base64 single-line string for environment variable injection:
-base64 -w 0 staging_passport_ed25519.pem
-# (use for AGENTGUARD_PASSPORT_PRIVATE_KEY)
+# 3. Dedicated Ed25519 Passport root seed (64 hex chars = 32-byte raw Ed25519 seed)
+python -c "import secrets; print(secrets.token_hex(32))"
+# -> AGENTGUARD_PASSPORT_PRIVATE_KEY
 
-# 4. Generate Internal Staging Webhook Verification Secret
-openssl rand -hex 32
+# 4. Internal staging webhook test secrets (if testing webhook signature verification)
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
----
-
-## 3. Environment Variable Classification Matrix
-
-Each environment variable is classified across three operational axes:
-
-| Axis | Possible Classifications | Definition |
-| :--- | :--- | :--- |
-| **Requirement Level** | `Required` / `Optional` | `Required` halts service startup if missing; `Optional` activates optional features or uses safe defaults. |
-| **Sensitivity** | `Secret` / `Non-Secret` | `Secret` requires encrypted secrets storage; `Non-Secret` can be displayed in build logs and plaintext templates. |
-| **Scope / Target** | `Staging-Only` / `Production-Only` / `Common (Different Value)` | `Staging-Only` applies solely to staging; `Common` is required in both but **must have distinct values**. |
+> [!NOTE]
+> `openssl rand -hex 32` produces identical 64-character hex output on hosts where `openssl` is installed; `python -c "import secrets; ..."` works natively on Windows workstations lacking `openssl`.
 
 ---
 
-## 4. Backend Environment Variable Inventory
+## 3. Codebase-Verified Backend Environment Variables (`106` Keys)
 
-### 4.1 Core Application & Cryptography
+Service legend: **API** = `agentguard-staging-backend`, **Worker** = `agentguard-staging-worker`, **Beat** = `agentguard-staging-beat`, **Redis** = `agentguard-staging-redis`, **All Services** = `API + Worker + Beat`, **Scripts** = operator/CLI scripts only.
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+### 3.1 Core Runtime, Cryptography & Auth Policy
+
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `ENVIRONMENT` | **Required** | Non-Secret | Common | `staging` | Set explicitly to `staging`. Never set to `production` in staging. |
-| `SECRET_KEY` | **Required** | **Secret** | Common (Distinct) | *`[GENERATE-NEW-64-HEX]`* | Must be newly generated via `openssl rand -hex 32`. Rejection on len < 32. |
-| `LOCAL_AES_MASTER_KEY` | **Required** | **Secret** | Common (Distinct) | *`[GENERATE-NEW-64-HEX]`* | Must be newly generated via `openssl rand -hex 32`. Used for vault encryption. |
-| `LOCAL_AES_MASTER_KEY_PREVIOUS` | Optional | **Secret** | Common (Distinct) | *(empty on initial staging)* | Used only during key rotation drills. Leave blank for fresh staging. |
-| `ALLOW_LOCAL_LOGIN` | **Required** | Non-Secret | Staging-Only | `True` | Permits staging test accounts to authenticate via email/password during testing. |
-| `DEFAULT_USER_PASSWORD` | Optional | Non-Secret | Staging-Only | `StagingGuardTest2026!` | Used solely for ephemeral automated test seeding if authorized. |
-| `AUTO_BOOTSTRAP_DB` | **Required** | Non-Secret | Staging-Only | `False` | Prevents uncoordinated DDL migration during web server boot. Schema managed via runbook. |
-| `RENDER_GIT_COMMIT` | Optional | Non-Secret | Common | *(Injected by Render)* | Render automatically populates the deployment Git commit hash. |
+| `ENVIRONMENT` | All Services, Scripts | **Yes** | No | `staging` | Activates fail-closed staging isolation guards in `backend/config.py`, `deps.py`, `supabase_admin.py`, and rate-limiter strict mode. |
+| `SECRET_KEY` | All Services | **Yes** | **Yes** | `[GENERATED-64-HEX]` | **Generate independently for staging** (>=32 chars required by `backend/config.py:49`). Also derives fallback HKDF keys if dedicated AES/Passport keys are omitted. |
+| `LOCAL_AES_MASTER_KEY` | All Services | **Yes** | **Yes** | `[GENERATED-64-HEX]` | **Generate independently for staging** (`backend/core/security.py:71`, 64-char hex or base64 32 bytes). |
+| `LOCAL_AES_MASTER_KEY_PREVIOUS` | All Services | No | **Yes** | *(unset on initial staging)* | Only set during key-rotation verification drills (`backend/core/security.py:82`). |
+| `AGENTGUARD_PASSPORT_KEY_ID` | All Services | No | No | `agentguard-staging-ed25519-v1` | Default `agentguard-root-ed25519-v1` (`backend/services/passport_service.py:25`). |
+| `AGENTGUARD_PASSPORT_PRIVATE_KEY` | All Services | **Recommended** | **Yes** | `[GENERATED-64-HEX]` | **Generate independently for staging** (32-byte seed as 64 hex or base64; falls back to HKDF from `SECRET_KEY` if unset). |
+| `ALLOW_LOCAL_LOGIN` | API | **Yes** | No | `true` | Enabled in `render.staging.yaml` for seeded QA/security tests; Supabase-linked (`auth_user_id IS NOT NULL`) accounts still blocked from `/auth/local-login`. |
+| `AUTO_BOOTSTRAP_DB` | All Services | **Yes** | No | `false` | Defaults `False` in `staging`/`production`; schema is managed exclusively via Alembic + RLS runbook. |
+| `RENDER_GIT_COMMIT` | API | Auto (Render) | No | *(injected by Render)* | Reported on `/health`, `/health/live`, `/health/ready` (`backend/config.py:33`). |
+| `GIT_COMMIT_SHA` | API | No | No | *(fallback if not Render)* | Fallback commit identifier when `RENDER_GIT_COMMIT` is absent (`backend/config.py:34`). |
 
-### 4.2 Network, CORS & Host Protection
+### 3.2 Network, CORS & Trusted Hosts
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `CORS_ORIGINS` | **Required** | Non-Secret | Staging-Only | `https://staging.agentguard.io,https://agentguard-staging.vercel.app` | Comma-separated list of staging web origins. Do not include production domain. |
-| `CORS_ORIGIN_REGEX` | Optional | Non-Secret | Staging-Only | `^https://([a-zA-Z0-9_-]+\.)?vercel\.app$` | Allows Vercel staging preview branches while testing. |
-| `TRUSTED_HOSTS` | **Required** | Non-Secret | Staging-Only | `agentguard-staging-backend.onrender.com,localhost,127.0.0.1` | Host header validation list. Must include staging Render backend hostname. |
+| `CORS_ORIGINS` | API | **Yes** | No | `https://agentguard-staging.vercel.app` | Must NOT contain `*` wildcard or production Vercel domains (`backend/config.py` fails closed in staging). `render.staging.yaml` marks `sync: false` on API service. |
+| `CORS_ORIGIN_REGEX` | API | No | No | *(unset / `None`, or narrow `^https://agentguard-staging(-[a-zA-Z0-9-]+)?\.vercel\.app$`)* | **Remediated in Checkpoint 1.5**: Defaults to `None` in staging (`backend/config.py`) and rejects permissive patterns matching third-party/production origins. |
+| `TRUSTED_HOSTS` | API | **Yes** | No | `agentguard-staging-backend.onrender.com,localhost,127.0.0.1` | Host header allowlist (`backend/config.py:96`). Set explicitly via Render `sync: false`. |
 
-### 4.3 Database & Supabase Configuration
+### 3.3 Database & Supabase Authentication
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `DATABASE_URL` | **Required** | **Secret** | Common (Distinct) | `postgresql://postgres:[STAGING-PW]@db.[STAGING-REF].supabase.co:5432/postgres` | Connects to the **dedicated staging Supabase database**. Never use production DB. |
-| `DB_POOL_SIZE` | Optional | Non-Secret | Common | `10` | SQLAlchemy pool size for staging traffic. |
-| `DB_MAX_OVERFLOW` | Optional | Non-Secret | Common | `20` | Max overflow connections above pool size. |
-| `DB_POOL_TIMEOUT` | Optional | Non-Secret | Common | `30` | Seconds to wait before timing out connection acquisition. |
-| `SUPABASE_URL` | **Required** | Non-Secret | Common (Distinct) | `https://[STAGING-PROJECT-ID].supabase.co` | Dedicated Staging Supabase project URL. |
-| `SUPABASE_PUBLISHABLE_KEY` | **Required** | Non-Secret | Common (Distinct) | `sb_publishable_[STAGING-KEY]` | Public staging Supabase API key. |
-| `SUPABASE_JWT_SECRET` | **Required** | **Secret** | Common (Distinct) | *`[STAGING-SUPABASE-JWT-SECRET]`* | Extracted from Staging Supabase Dashboard -> Project Settings -> API. |
-| `SUPABASE_SERVICE_ROLE_KEY` | **Required** | **Secret** | Common (Distinct) | *`[STAGING-SERVICE-ROLE-KEY]`* | High-privilege key for admin backend operations in staging. |
+| `DATABASE_URL` | All Services | **Yes** | **Yes** | `postgresql://postgres:[STAGING-DB-PW]@db.[STAGING-REF].supabase.co:5432/postgres?sslmode=require` | Dedicated `AgentGuard-Staging` DB URL (`postgresql://` normalized from `postgres://`). Production ref `xjragvyzlailmtfwjfnm` raises `RuntimeError`. |
+| `DB_POOL_SIZE` | All Services | No | No | `10` | SQLAlchemy connection pool size (`backend/config.py:120`). Keep modest on Supabase starter/session pooler. |
+| `DB_MAX_OVERFLOW` | All Services | No | No | `20` | Max overflow connections (`backend/config.py:121`). |
+| `DB_POOL_TIMEOUT` | All Services | No | No | `30` | Connection wait timeout in seconds (`backend/config.py:122`). |
+| `SUPABASE_URL` | All Services | **Yes** | No | `https://[STAGING-REF].supabase.co` | Dedicated `AgentGuard-Staging` API URL. Must NOT match production ref. |
+| `SUPABASE_PUBLISHABLE_KEY` | All Services | **Yes** | No | `sb_publishable_[STAGING-KEY]` | From Staging Supabase Project Settings -> API. Production key raises `RuntimeError`. |
+| `SUPABASE_JWT_SECRET` | All Services | **Yes** | **Yes** | `[STAGING-SUPABASE-JWT-SECRET]` | Minimum 16 chars enforced in staging (`backend/config.py:150`). Extracted from Staging Supabase Settings -> API -> JWT Settings. |
+| `SUPABASE_SERVICE_ROLE_KEY` | All Services | **Yes** | **Yes** | `[STAGING-SERVICE-ROLE-KEY]` | Required for full Supabase Auth registration/reset sync (`backend/core/supabase_admin.py:54`). Never expose to frontend. |
 
-### 4.4 Redis, Caching & Distributed Workers (Celery)
+### 3.4 Redis, Global Distributed Rate Limiting & Celery
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `REDIS_URL` | **Required** | **Secret** | Common (Distinct) | `rediss://default:[STAGING-REDIS-PW]@agentguard-staging-redis:6379` | Dedicated Staging Redis instance on Render or Upstash. |
-| `CELERY_BROKER_URL` | **Required** | **Secret** | Common (Distinct) | `rediss://default:[STAGING-REDIS-PW]@agentguard-staging-redis:6379/0` | Points to staging Redis database 0. |
-| `CELERY_RESULT_BACKEND` | **Required** | **Secret** | Common (Distinct) | `rediss://default:[STAGING-REDIS-PW]@agentguard-staging-redis:6379/0` | Points to staging Redis database 0. |
-| `CELERY_TASK_ALWAYS_EAGER` | **Required** | Non-Secret | Staging-Only | `False` | Must be `False` in staging to verify true async background worker execution. |
+| `REDIS_URL` | All Services | **Yes** | **Yes** | *(Render `fromService` `agentguard-staging-redis` `connectionString`)* | Internal private Render KeyValue `redis://...` (or external TLS `rediss://...`). |
+| `CELERY_BROKER_URL` | All Services | **Yes** | **Yes** | *(Render `fromService` `agentguard-staging-redis` `connectionString`)* | Falls back to `REDIS_URL` if unset (`backend/config.py:199`). **Note**: If using external `rediss://`, append `?ssl_cert_reqs=CERT_REQUIRED` because `celery_app.py` does not pass `broker_use_ssl`. |
+| `CELERY_RESULT_BACKEND` | All Services | **Yes** | **Yes** | *(Render `fromService` `agentguard-staging-redis` `connectionString`)* | Falls back to `REDIS_URL` if unset (`backend/config.py:200`). Same `rediss://` query param note applies. |
+| `CELERY_TASK_ALWAYS_EAGER` | All Services | **Yes** | No | `false` | Forces true async Redis broker execution in staging (`render.staging.yaml:22`). |
+| `RATE_LIMIT_ENABLED` | API | **Yes** | No | `true` | Enables AG-SEC-02 distributed middleware (`backend/config.py:210`). |
+| `RATE_LIMIT_REDIS_URL` | API | No | **Yes** | *(defaults to `REDIS_URL`)* | Override only if rate limiter uses a separate Redis from Celery (`backend/config.py:211`). |
+| `RATE_LIMIT_STORAGE_BACKEND` | API | **Yes** | No | `REDIS` | Set to `REDIS` in `render.staging.yaml:28` (`AUTO`, `REDIS`, `MEMORY`). |
+| `RATE_LIMIT_PUBLIC_LIMIT` | API | No | No | `60` | Requests per `RATE_LIMIT_WINDOW_SECONDS` (`backend/config.py:212`). |
+| `RATE_LIMIT_AUTH_LIMIT` | API | No | No | `5` | Sensitive auth endpoints (`/auth/login`, `/auth/local-login`, OTP routes) — fail-closed `503` if Redis down. |
+| `RATE_LIMIT_MACHINE_AUTH_LIMIT` | API | No | No | `30` | Machine `/runtime/auth` limit per window — fail-closed `503` if Redis down. |
+| `RATE_LIMIT_API_KEY_LIMIT` | API | No | No | `1200` | Per-tenant API key throughput limit (`backend/config.py:215`). |
+| `RATE_LIMIT_AI_USER_LIMIT` | API | No | No | `20` | Per-user AI endpoint limit (`backend/config.py:216`). |
+| `RATE_LIMIT_AI_TENANT_LIMIT` | API | No | No | `100` | Per-organization AI endpoint aggregate limit (`backend/config.py:217`). |
+| `RATE_LIMIT_WINDOW_SECONDS` | API | No | No | `60` | Sliding window interval in seconds (`backend/config.py:218`). |
+| `RATE_LIMIT_TRUSTED_PROXIES` | API | No | No | `127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | Trusted reverse proxy CIDRs for `X-Forwarded-For` traversal (`backend/config.py:221`). |
+| `RATE_LIMIT_TRUST_CLOUDFLARE_HEADERS` | API | **Yes** | No | `false` | Must remain `false` unless Cloudflare is explicitly deployed in front of Render (`render.staging.yaml:30`). |
 
-### 4.4.1 Global Distributed Rate Limiting (AG-SEC-02)
+### 3.5 Email & Alerting Notifications
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `RATE_LIMIT_ENABLED` | **Required** | Non-Secret | Common | `True` | Global rate limiting toggle. Must remain enabled in staging and production. |
-| `RATE_LIMIT_REDIS_URL` | Optional | **Secret** | Common (Distinct) | `rediss://default:[STAGING-REDIS-PW]@agentguard-staging-redis:6379` | Dedicated Redis URL for rate limiting; falls back to `REDIS_URL` if empty. |
-| `RATE_LIMIT_PUBLIC_LIMIT` | Optional | Non-Secret | Common | `60` | Public / general API rate limit in requests per 60-second window. |
-| `RATE_LIMIT_AUTH_LIMIT` | Optional | Non-Secret | Common | `5` | Sensitive authentication limit (login, register, OTP) per 60-second window. |
-| `RATE_LIMIT_MACHINE_AUTH_LIMIT` | Optional | Non-Secret | Common | `30` | Machine Agent Auth (`/runtime/auth`) limit per 60-second window (fail-closed). |
-| `RATE_LIMIT_API_KEY_LIMIT` | Optional | Non-Secret | Common | `1200` | API key / machine token limit per organization per 60-second window. |
-| `RATE_LIMIT_AI_USER_LIMIT` | Optional | Non-Secret | Common | `20` | AI assistant / LLM inference limit per authenticated user per 60-second window. |
-| `RATE_LIMIT_AI_TENANT_LIMIT` | Optional | Non-Secret | Common | `100` | AI assistant aggregate limit per tenant per 60-second window. |
-| `RATE_LIMIT_WINDOW_SECONDS` | Optional | Non-Secret | Common | `60` | Rolling sliding-window duration in seconds. |
-| `RATE_LIMIT_STORAGE_BACKEND` | Optional | Non-Secret | Staging-Only | `AUTO` | `AUTO` (uses Redis if available, memory fallback in dev), `REDIS`, or `MEMORY`. |
-| `RATE_LIMIT_TRUSTED_PROXIES` | Optional | Non-Secret | Common | `127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | Comma-separated trusted reverse proxy CIDR networks for anti-spoofing. |
-| `RATE_LIMIT_TRUST_CLOUDFLARE_HEADERS` | Optional | Non-Secret | Staging-Only | `False` | Only enable (`True`) if edge proxy is verified Cloudflare terminating at staging. |
+| `EMAIL_PROVIDER` | API, Worker | **Yes** | No | `MOCK` *(or `SMTP` -> Mailtrap)* | `render.staging.yaml:24` sets `MOCK`. Blocks outbound emails to external users; `MOCK` stores messages per-process in memory. |
+| `BREVO_API_KEY` | API, Worker | No | **Yes** | *(unset in staging)* | Must never hold production Brevo key (`backend/config.py:231`). |
+| `BREVO_FROM_EMAIL` | API, Worker | No | No | *(unset)* | Optional staging-only sender if testing isolated Brevo sandbox. |
+| `BREVO_FROM_NAME` | API, Worker | No | No | `AGENTGUARD Staging` | Default `"AGENTGUARD"` (`backend/config.py:233`). |
+| `RESEND_API_KEY` | API, Worker | No | **Yes** | *(unset in staging)* | Never reuse production Resend API key (`backend/config.py:234`). |
+| `RESEND_FROM_EMAIL` | API, Worker | No | No | `AgentGuard Staging <onboarding@resend.dev>` | Staging sender label if Resend sandbox is explicitly enabled (`backend/config.py:235`). |
+| `SMTP_HOST` | API, Worker | No | No | `sandbox.smtp.mailtrap.io` *(when using `SMTP`)* | Leave blank when `EMAIL_PROVIDER=MOCK` (`backend/config.py:236`). |
+| `SMTP_PORT` | API, Worker | No | No | `587` | Default `587` (`backend/config.py:237`). |
+| `SMTP_USERNAME` | API, Worker | No | **Yes** | `[MAILTRAP-STAGING-USER]` *(optional)* | Required only when testing `EMAIL_PROVIDER=SMTP` against Mailtrap. |
+| `SMTP_PASSWORD` | API, Worker | No | **Yes** | `[MAILTRAP-STAGING-PASS]` *(optional)* | Required only when testing `EMAIL_PROVIDER=SMTP` against Mailtrap. |
+| `SMTP_USE_TLS` | API, Worker | No | No | `true` | Default `True` (`backend/config.py:240`). |
+| `SMTP_FROM_EMAIL` | API, Worker | No | No | `staging-noreply@agentguard.local` | Default `noreply@agentguard.com` (`backend/config.py:241`). |
+| `SLACK_WEBHOOK_URL` | API, Worker | No | **Yes** | *(unset or dedicated staging channel)* | Checked by `/integrations` and `/platform/settings` (`routers/integrations.py:51`). Never point at prod alerting Slack. |
+| `SLACK_BOT_TOKEN` | API, Worker | No | **Yes** | *(unset in staging)* | Checked by `/integrations` & `/platform/settings`. |
+| `TEAMS_WEBHOOK_URL` | API, Worker | No | **Yes** | *(unset in staging)* | Checked by `/integrations` (`routers/integrations.py:52`). |
 
-### 4.5 Email & Notification Delivery
+### 3.6 LLM / AI Providers
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `EMAIL_PROVIDER` | **Required** | Non-Secret | Staging-Only | `MOCK` *(or `SMTP` with Mailtrap)* | Set to `MOCK` or `SMTP`. Prevents accidental email dispatch to real users. |
-| `BREVO_API_KEY` | Optional | **Secret** | Common (Distinct) | *(leave blank in staging if using MOCK)* | If testing Brevo sandbox, use staging sub-account key. |
-| `BREVO_FROM_EMAIL` | Optional | Non-Secret | Common | `staging-noreply@agentguard.io` | Verified staging sender identity. |
-| `BREVO_FROM_NAME` | Optional | Non-Secret | Common | `AGENTGUARD Staging` | Clear sender label identifying staging traffic. |
-| `RESEND_API_KEY` | Optional | **Secret** | Common (Distinct) | *(leave blank in staging)* | Never use production Resend API key. |
-| `SMTP_HOST` | Optional | Non-Secret | Staging-Only | `sandbox.smtp.mailtrap.io` | Staging virtual mailbox / capture sandbox host. |
-| `SMTP_PORT` | Optional | Non-Secret | Staging-Only | `587` | Mailtrap sandbox port. |
-| `SMTP_USERNAME` | Optional | **Secret** | Staging-Only | *`[MAILTRAP-STAGING-USER]`* | Staging sandbox credential. |
-| `SMTP_PASSWORD` | Optional | **Secret** | Staging-Only | *`[MAILTRAP-STAGING-PASS]`* | Staging sandbox credential. |
-| `SMTP_USE_TLS` | Optional | Non-Secret | Staging-Only | `True` | Enforces TLS connection to sandbox. |
-| `SMTP_FROM_EMAIL` | Optional | Non-Secret | Staging-Only | `staging-alerts@agentguard.io` | Header from-address. |
+| `LLM_PROVIDER` | API, Worker | No | No | `NONE` *(or `AUTO` with capped staging key)* | `backend/config.py:257`. Use `NONE` initially unless testing AI inference routes. |
+| `OPENAI_API_KEY` | API, Worker | No | **Yes** | *(unset or low-cap staging key)* | Checked by `config.py:258` and `integrations.py:39`. Never reuse production quota key. |
+| `OPENAI_MODEL` | API, Worker | No | No | `gpt-4o-mini` | Default `gpt-4o-mini` (`backend/config.py:259`). |
+| `ANTHROPIC_API_KEY` | API, Worker | No | **Yes** | *(unset or low-cap staging key)* | Checked by `config.py:260` and `integrations.py:40`. |
+| `ANTHROPIC_MODEL` | API, Worker | No | No | `claude-3-5-sonnet-20241022` | Default model (`backend/config.py:261`). |
+| `GEMINI_API_KEY` | API, Worker | No | **Yes** | *(unset or low-cap staging key)* | Checked by `config.py:262` and `integrations.py:41`. |
+| `GOOGLE_API_KEY` | API, Worker | No | **Yes** | *(unset)* | Alternative Gemini credential checked in `backend/routers/integrations.py:41`. |
+| `GEMINI_MODEL` | API, Worker | No | No | `gemini-1.5-flash` | Default model (`backend/config.py:263`). |
 
-### 4.6 AI Providers & Intelligence (Sandboxed Mocking vs Dedicated Keys)
+### 3.7 Object Storage & Data Governance Retention
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `LLM_PROVIDER` | Optional | Non-Secret | Common | `AUTO` *(or `NONE` for unit tests)* | Determines AI assistant fallback provider. |
-| `OPENAI_API_KEY` | Optional | **Secret** | Common (Distinct) | `sk-proj-staging-...` *(spend-capped)* | Dedicated staging OpenAI key with a strictly enforced \$20/month quota limit. |
-| `OPENAI_MODEL` | Optional | Non-Secret | Common | `gpt-4o-mini` | Cost-effective model for staging verification. |
-| `ANTHROPIC_API_KEY` | Optional | **Secret** | Common (Distinct) | `sk-ant-staging-...` *(spend-capped)* | Dedicated staging key with hard spending limits. |
-| `ANTHROPIC_MODEL` | Optional | Non-Secret | Common | `claude-3-5-sonnet-20241022` | Staging evaluation model. |
-| `GEMINI_API_KEY` | Optional | **Secret** | Common (Distinct) | `AIzaSy-staging-...` | Dedicated staging Google AI Studio key. |
-| `GEMINI_MODEL` | Optional | Non-Secret | Common | `gemini-1.5-flash` | Fast staging validation model. |
+| `OBJECT_STORAGE_PROVIDER` | API, Worker | No | No | `LOCAL` | `LOCAL` or dedicated staging `S3` (`backend/config.py:244`). |
+| `S3_ENDPOINT` | API, Worker | No | No | *(unset or staging endpoint)* | Custom S3-compatible endpoint (`backend/config.py:245`). |
+| `S3_BUCKET` | API, Worker | No | No | *(unset or `agentguard-staging-reports`)* | Dedicated staging bucket only — never production bucket (`backend/config.py:246`). |
+| `S3_ACCESS_KEY` | API, Worker | No | **Yes** | *(unset or staging IAM key)* | Staging-only scoped IAM access key (`backend/config.py:247`). |
+| `S3_SECRET_KEY` | API, Worker | No | **Yes** | *(unset or staging IAM secret)* | Staging-only IAM secret (`backend/config.py:248`). |
+| `S3_REGION` | API, Worker | No | No | `ap-southeast-1` | Defaults `us-east-1` (`backend/config.py:249`). |
+| `AWS_ACCESS_KEY_ID` | API | No | **Yes** | *(unset)* | Checked by `/integrations` cloud storage status (`routers/integrations.py:48`). |
+| `AWS_SECRET_ACCESS_KEY` | API | No | **Yes** | *(unset)* | Checked alongside `AWS_ACCESS_KEY_ID` (`routers/integrations.py:48`). |
+| `AUDIT_LOG_RETENTION_DAYS` | Worker, Beat | No | No | `365` | Used by `tasks/retention_tasks.py` (`backend/config.py:252`). |
+| `TELEMETRY_RETENTION_DAYS` | Worker, Beat | No | No | `90` | Used by `tasks/retention_tasks.py` (`backend/config.py:253`). |
+| `EXPIRED_SESSION_RETENTION_DAYS` | Worker, Beat | No | No | `7` | Used by `tasks/retention_tasks.py` (`backend/config.py:254`). |
 
-### 4.7 Object Storage, SIEM & Sandboxing
+### 3.8 SIEM Forwarding Pipeline
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `OBJECT_STORAGE_PROVIDER` | Optional | Non-Secret | Staging-Only | `LOCAL` *(or `S3` with staging bucket)* | Keep `LOCAL` for containerized runs or use isolated staging S3 bucket. |
-| `S3_ENDPOINT` | Optional | Non-Secret | Common | *(blank or staging endpoint)* | Custom S3 / MinIO endpoint if configured. |
-| `S3_BUCKET` | Optional | Non-Secret | Common (Distinct) | `agentguard-staging-reports` | Dedicated staging bucket. Never use production bucket. |
-| `S3_ACCESS_KEY` | Optional | **Secret** | Common (Distinct) | *`[STAGING-S3-KEY]`* | Scoped IAM user for staging bucket only. |
-| `S3_SECRET_KEY` | Optional | **Secret** | Common (Distinct) | *`[STAGING-S3-SECRET]`* | Scoped IAM secret. |
-| `S3_REGION` | Optional | Non-Secret | Common | `us-east-1` | S3 region. |
-| `SIEM_FORWARDER_URL` | Optional | Non-Secret | Common (Distinct) | `https://staging-siem.agentguard.io/v1/logs` | Staging log collector URL. |
-| `SIEM_AUTH_TOKEN` | Optional | **Secret** | Common (Distinct) | *`[STAGING-SIEM-TOKEN]`* | Dedicated token for staging log pipeline. |
-| `SIEM_PROVIDER` | Optional | Non-Secret | Common | `GENERIC_HTTP` | SIEM transport protocol. |
-| `SANDBOX_PROVIDER` | Optional | Non-Secret | Staging-Only | `MOCK_TEST_WORKER` | Safe mock provider for staging environment. |
-| `SANDBOX_ALLOW_NETWORK` | Optional | Non-Secret | Staging-Only | `False` | Prevents outbound network calls from sandbox workers. |
+| `SIEM_PROVIDER` | API, Worker | No | No | `GENERIC_HTTP` | `GENERIC_HTTP`, `SPLUNK_HEC`, or `DATADOG` (`backend/config.py:270`). |
+| `SIEM_FORWARDER_URL` | API, Worker | No | No | *(unset or isolated staging HTTP sink)* | Never point at production SIEM (`backend/config.py:268`). |
+| `SIEM_AUTH_TOKEN` | API, Worker | No | **Yes** | *(unset or staging sink token)* | Dedicated staging token (`backend/config.py:269`). |
+| `SIEM_FORMAT` | API, Worker | No | No | `JSONL` | `JSONL` or `CEF` (`backend/config.py:271`). |
+| `SIEM_BATCH_SIZE` | Worker | No | No | `100` | Default `100` (`backend/config.py:272`). |
+| `SIEM_TIMEOUT_SECONDS` | API, Worker | No | No | `10` | Default `10` (`backend/config.py:273`). |
+| `SIEM_MAX_RETRIES` | Worker, Beat | No | No | `3` | Default `3` (`backend/config.py:274`). |
+| `SPLUNK_HEC_URL` | API, Worker | No | No | *(unset)* | Dedicated Splunk HEC staging endpoint (`backend/config.py:277`). |
+| `SPLUNK_HEC_TOKEN` | API, Worker | No | **Yes** | *(unset)* | Dedicated Splunk staging HEC token (`backend/config.py:278`). |
 
-### 4.8 Billing, Webhooks & Integrations
+### 3.9 Tool Proxy & External Sandbox Security
 
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Secret Generation / Sourcing Rule |
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `STRIPE_SECRET_KEY` | Optional | **Secret** | Common (Distinct) | `sk_test_...` | Must be a Stripe **Test Mode** secret key. |
-| `STRIPE_PUBLISHABLE_KEY` | Optional | Non-Secret | Common (Distinct) | `pk_test_...` | Stripe **Test Mode** publishable key. |
-| `STRIPE_WEBHOOK_SECRET` | Optional | **Secret** | Common (Distinct) | `whsec_staging_...` | Generated in Stripe Dashboard for staging endpoint webhook. |
-| `BILLING_WEBHOOK_VERIFICATION_MANDATORY` | **Required** | Non-Secret | Common | `True` | Enforces cryptographic signature verification on billing webhooks. |
-| `RAZORPAY_KEY_ID` | Optional | Non-Secret | Common (Distinct) | `rzp_test_...` | Razorpay **Test Mode** key ID. |
-| `RAZORPAY_KEY_SECRET` | Optional | **Secret** | Common (Distinct) | *`[RAZORPAY-TEST-SECRET]`* | Razorpay **Test Mode** secret. |
-| `AGENTGUARD_ALLOW_LOCAL_TOOLS` | **Required** | Non-Secret | Staging-Only | `False` | Prevents agents from executing SSRF/local tool calls in staging. |
-| `AGENTGUARD_ALLOW_LOCAL_SANDBOX` | **Required** | Non-Secret | Staging-Only | `False` | Prevents local sandbox execution. |
+| `AGENTGUARD_ALLOW_LOCAL_TOOLS` | API, Worker | **Yes** | No | `false` | Defaults `false` (`backend/services/tool_proxy_service.py:187`). Set explicitly `false` in staging so localhost/SSRF tool calls are blocked identically to prod. |
+| `AGENTGUARD_ALLOWED_TOOL_PORTS` | API, Worker | No | No | *(unset; defaults `80, 443`)* | `tool_proxy_service.py:310`. Leave unset in staging unless non-standard staging sink port is explicitly needed. |
+| `AGENTGUARD_ALLOW_LOCAL_SANDBOX` | API, Worker | **Yes** | No | `false` | Defaults `false` (`backend/services/sandbox_service.py:238`). Prevents local process execution on cloud hosts. |
+| `SANDBOX_PROVIDER` | API, Worker | No | No | `MOCK_TEST_WORKER` *(or `NOT_CONFIGURED`)* | `NOT_CONFIGURED`, `REMOTE_WORKER`, `GVISOR`, `FIRECRACKER`, or `MOCK_TEST_WORKER` (`backend/config.py:282`). |
+| `SANDBOX_ENDPOINT_URL` | API, Worker | No | No | *(unset unless isolated remote sandbox exists)* | External sandbox worker URL (`backend/config.py:283`). |
+| `SANDBOX_API_KEY` | API, Worker | No | **Yes** | *(unset or staging sandbox token)* | Auth key for remote sandbox (`backend/config.py:284`). |
+| `SANDBOX_DEFAULT_TIMEOUT_SECONDS` | API, Worker | No | No | `30` | Default `30` (`backend/config.py:285`). |
+| `SANDBOX_MAX_MEMORY_MB` | API, Worker | No | No | `512` | Default `512` (`backend/config.py:286`). |
+| `SANDBOX_MAX_CPU_CORES` | API, Worker | No | No | `1.0` | Default `1.0` (`backend/config.py:287`). |
+| `SANDBOX_MAX_PROCESSES` | API, Worker | No | No | `32` | Default `32` (`backend/config.py:288`). |
+| `SANDBOX_MAX_OUTPUT_SIZE_BYTES` | API, Worker | No | No | `65536` | Default `65536` / 64 KB (`backend/config.py:289`). |
+| `SANDBOX_ALLOW_NETWORK` | API, Worker | **Yes** | No | `false` | Defaults `False` (`backend/config.py:290`). Keep `false` in staging. |
+| `SANDBOX_ARTIFACT_RETENTION_HOURS` | Worker, Beat | No | No | `24` | Used by `tasks/sandbox_tasks.py` (`backend/config.py:291`). |
+
+### 3.10 Billing & Webhook Security
+
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `BILLING_WEBHOOK_VERIFICATION_MANDATORY` | API | **Yes** | No | `true` | **Remediated in Checkpoint 1.5**: `backend/routers/billing.py` now enforces mandatory webhook verification whenever `ENVIRONMENT` is `production` or `staging`, and `render.staging.yaml` explicitly sets `"true"`. |
+| `STRIPE_SECRET_KEY` | API | No | **Yes** | *(unset or `sk_test_...` only)* | Never set `sk_live_...` in staging (`backend/routers/billing.py:49`). |
+| `STRIPE_API_KEY` | API | No | **Yes** | *(unset)* | Alternative check in `backend/routers/integrations.py:44`. |
+| `STRIPE_PUBLISHABLE_KEY` | API | No | No | *(unset or `pk_test_...` only)* | Test mode only (`backend/routers/billing.py:50`). |
+| `STRIPE_WEBHOOK_SECRET` | API | No | **Yes** | *(unset or `whsec_test_...`)* | Generated independently for staging webhook endpoint (`backend/routers/billing.py:189`). |
+| `RAZORPAY_KEY_ID` | API | No | No | *(unset or `rzp_test_...` only)* | Never set `rzp_live_...` (`backend/routers/billing.py:51`). |
+| `RAZORPAY_KEY_SECRET` | API | No | **Yes** | *(unset or test secret)* | Test mode only (`backend/routers/billing.py:52`). |
+| `RAZORPAY_WEBHOOK_SECRET` | API | No | **Yes** | *(unset or staging test HMAC)* | Generated for staging webhook tests (`backend/routers/billing.py:285`). |
+
+### 3.11 Operator / Admin Script Guard Flags
+
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `DEFAULT_USER_PASSWORD` | API (`platform.py`), Scripts | No | **Yes** | `[STAGING-TEST-SEED-PW]` | Optional default password when SUPER_ADMIN provisions org via `/api/platform/organizations` (`backend/routers/platform.py:369`). Set distinct staging test password if used. |
+| `ALLOW_DEMO_SEED` | CLI Scripts Only | No | No | `false` *(set `true` only for one-off controlled staging seed)* | Fails closed unless `true` (`backend/scripts/seed_demo_orgs.py:21`). Never leave enabled in web env! |
+| `DEMO_ACCOUNTS_PASSWORD` | CLI Scripts Only | No | **Yes** | `[STAGING-QA-DEMO-PW]` | Password used only by `seed_demo_orgs.py:35` when explicitly invoked. |
+| `ALLOW_RAW_PURGE` | CLI Scripts Only | No | No | `false` | `clean_demo_data.py:14,28` already rejects `ENVIRONMENT=staging` AND unknown DB names; do not alter allowlist for staging. |
+| `CONFIRM_PRODUCTION_WEBHOOK_MIGRATION` | CLI Scripts Only | No | No | *(not used in staging)* | Required only when `migrate_webhook_secrets.py:33` runs in `production`. |
 
 ---
 
-## 5. Frontend Environment Variable Inventory (Vercel Staging)
+## 4. Render Platform Keys (`render.staging.yaml`) & Blueprint Discrepancy Notes
 
-Frontend variables are injected during Vercel build time and runtime for the staging environment.
-
-| Variable Name | Requirement | Sensitivity | Scope | Safe Staging Placeholder / Default | Sourcing Rule |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `NEXT_PUBLIC_SITE_URL` | **Required** | Non-Secret | Staging-Only | `https://agentguard-staging.vercel.app` | Staging frontend deployment canonical URL. |
-| `NEXT_PUBLIC_API_URL` | **Required** | Non-Secret | Staging-Only | `https://agentguard-staging-backend.onrender.com/api` | Points directly to the **Staging Backend API**. |
-| `NEXT_PUBLIC_WS_URL` | **Required** | Non-Secret | Staging-Only | `wss://agentguard-staging-backend.onrender.com/ws` | Staging WebSocket live telemetry endpoint. |
-| `NEXT_PUBLIC_SUPABASE_URL` | **Required** | Non-Secret | Common (Distinct) | `https://[STAGING-PROJECT-ID].supabase.co` | Dedicated Staging Supabase project URL. |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | **Required** | Non-Secret | Common (Distinct) | `sb_publishable_[STAGING-KEY]` | Public staging Supabase API key for auth clients. |
-| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`| **Required** | Non-Secret | Common (Distinct) | `sb_publishable_[STAGING-KEY]` | Alternative alias for Supabase anon key. |
-| `BACKEND_API_URL` | Optional | Non-Secret | Staging-Only | `https://agentguard-staging-backend.onrender.com` | Server-side proxy destination used by `next.config.mjs`. |
-
----
-
-## 6. Staging Overrides vs Production Reference Comparison
-
-| Key Setting | Production Baseline | Staging Target | Security / Isolation Reason |
+| Variable Name | Service | Status in Code / Render | Preflight Note |
 | :--- | :--- | :--- | :--- |
-| `ENVIRONMENT` | `production` | `staging` | Prevents production-specific locks while enforcing staging security controls. |
-| `ALLOW_LOCAL_LOGIN` | `False` | `True` | Allows QA and security regression tests with seeded credentials. |
-| `AUTO_BOOTSTRAP_DB` | `False` | `False` | Ensures schema is modified only via manual migration scripts. |
-| `EMAIL_PROVIDER` | `BREVO` (Live) | `MOCK` / `SMTP` (Mailtrap) | Eliminates all possibility of sending emails to real customer addresses. |
-| `DATABASE_URL` | `...xjragvyzlailmtfwjfnm...` | `...[staging-project-ref]...` | Complete data layer separation. Zero cross-contamination. |
-| `REDIS_URL` | `agentguard-redis` | `agentguard-staging-redis` | Complete worker job and rate-limit cache isolation. |
-| `CELERY_TASK_ALWAYS_EAGER` | `False` | `False` | Validates true distributed task queuing under real Redis conditions. |
-| `STRIPE_SECRET_KEY` | `sk_live_...` | `sk_test_...` | No actual financial charges can occur in staging. |
-| `SANDBOX_PROVIDER` | `NOT_CONFIGURED` | `MOCK_TEST_WORKER` | Controlled execution harness for security tool testing. |
+| `PYTHON_VERSION` | Render Build | `3.10.12` | Matches Docker `python:3.10-slim` and local `3.10.11`. |
+| `PORT` | API (`uvicorn`) | Auto-injected by Render | Bound in `uvicorn ... --port $PORT`. |
+| `PROJECT_NAME` | Declared in `render.staging.yaml:13` | **Not read from env** | `backend/config.py:15` sets `PROJECT_NAME = "AGENTGUARD"` statically without `os.getenv`. |
+| `API_V1_STR` | Declared in `render.staging.yaml:15` | **Not read from env** | `backend/config.py:17` sets `API_V1_STR = "/api"` statically without `os.getenv`. |
 
 ---
 
-## 7. Pre-Deployment Secret Validation Checklist
+## 5. Codebase-Verified Frontend Environment Variables (Vercel Staging — `12` References)
 
-Before initiating the staging service deployment on Render and Vercel, the release engineer must verify:
+All `process.env.*` references found in `frontend/` (`git grep`):
 
-- [ ] `SECRET_KEY` was generated with at least 32 bytes (64 hex characters) of CSPRNG entropy.
-- [ ] `LOCAL_AES_MASTER_KEY` is completely distinct from the production master key.
-- [ ] `DATABASE_URL` contains the host of the dedicated staging Supabase project, verified via hostname inspection.
-- [ ] `REDIS_URL` points to the dedicated staging Redis service.
-- [ ] `EMAIL_PROVIDER` is verified as `MOCK` or `SMTP` (configured to Mailtrap).
-- [ ] `STRIPE_SECRET_KEY` begins with `sk_test_` and never `sk_live_`.
-- [ ] No production credentials exist anywhere within `.env` files or deployment scripts.
-- [ ] Frontend `NEXT_PUBLIC_API_URL` points to `agentguard-staging-backend.onrender.com` and not the production backend.
+| Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Usage Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `NEXT_PUBLIC_APP_ENV` | Frontend (Build + Client) | **Yes** | No | `staging` | **Critical**: Activates fail-closed staging checks in **both** `frontend/next.config.mjs` (build time) and `frontend/src/lib/supabase.ts` (client runtime). |
+| `NEXT_PUBLIC_ENVIRONMENT` | Frontend | Alias of above | No | `staging` *(optional if `NEXT_PUBLIC_APP_ENV=staging`)* | Alternate flag checked identically in `next.config.mjs:7` and `supabase.ts:9`. |
+| `VERCEL_ENV` | Vercel System | Auto (Vercel) | No | `preview` (or `production` on dedicated project) | Checked by `next.config.mjs:8` & `supabase.ts:11`. |
+| `NEXT_PUBLIC_VERCEL_ENV` | Vercel System | Auto (Vercel) | No | *(System Env Vars exposed)* | Checked by client `supabase.ts:10`. Do not rely on it alone — always set `NEXT_PUBLIC_APP_ENV=staging`. |
+| `VERCEL_GIT_COMMIT_REF` | Vercel System | Auto (Vercel) | No | `staging` | Checked by `next.config.mjs:9`. |
+| `NEXT_PUBLIC_SITE_URL` | Frontend | **Yes** | No | `https://agentguard-staging.vercel.app` | **Fail-closed in staging**: `frontend/src/lib/staging-guard.mjs` + `frontend/src/app/layout.tsx` abort build/runtime if omitted or referencing production domains. |
+| `NEXT_PUBLIC_API_URL` | Frontend | **Yes** | No | `https://agentguard-staging-backend.onrender.com/api` | Build fails closed if targeting `agentguard-backend.onrender.com`. Used in `src/lib/api.ts`, `reports`, `platform`, and `next.config.mjs` rewrites. |
+| `NEXT_PUBLIC_WS_URL` | Frontend | **Yes** | No | `wss://agentguard-staging-backend.onrender.com/ws` | Staging WebSocket endpoint (`src/lib/api.ts:54`, `src/app/(app)/activity/page.tsx:19`). |
+| `BACKEND_API_URL` | Frontend (Server Rewrite) | Optional | No | `https://agentguard-staging-backend.onrender.com` | Server-side `/api/:path*` rewrite target in `frontend/next.config.mjs:41`; defaults to stripping `/api` off `NEXT_PUBLIC_API_URL` if unset. |
+| `NEXT_PUBLIC_SUPABASE_URL` | Frontend | **Yes** | No | `https://[STAGING-REF].supabase.co` | Dedicated staging Supabase URL. Build & runtime abort if missing or matching prod ref `xjragvyzlailmtfwjfnm`. |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Frontend | **Yes** | No | `sb_publishable_[STAGING-KEY]` | Dedicated staging Supabase publishable/anon key. Build & runtime abort if missing or matching prod key. |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Frontend | Optional Alias | No | `sb_publishable_[STAGING-KEY]` | Accepted fallback alias in `next.config.mjs:16` and `supabase.ts:17`. |
+
+---
+
+## 6. Pre-Deploy Verification Gate
+
+Before starting Render or Vercel staging deploys:
+1. Verify all **Required** staging keys are populated with **newly generated / staging-only** values (`0` matches to production ref `xjragvyzlailmtfwjfnm` or `agentguard-backend.onrender.com`).
+2. Confirm **`BILLING_WEBHOOK_VERIFICATION_MANDATORY=true`**, **`AGENTGUARD_ALLOW_LOCAL_TOOLS=false`**, **`AGENTGUARD_ALLOW_LOCAL_SANDBOX=false`**, **`EMAIL_PROVIDER=MOCK`**, and narrowed **`CORS_ORIGIN_REGEX`** are explicitly set in Render staging.
+3. Confirm **`NEXT_PUBLIC_APP_ENV=staging`** and **`NEXT_PUBLIC_SITE_URL=https://agentguard-staging.vercel.app`** are set in Vercel staging before building.

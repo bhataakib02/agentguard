@@ -6,7 +6,7 @@ Never reports fake operational states for unconfigured services.
 Exposes zero secrets.
 """
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 import datetime
@@ -14,6 +14,7 @@ import os
 from typing import Dict, Any
 
 from database import get_db
+from config import settings
 from core.deps import get_current_user
 import models
 
@@ -69,12 +70,14 @@ def get_system_health(
         else "SMTP provider not configured in environment (email dispatch disabled)"
     )
 
-    # 5. Phase 6D: Infrastructure Health Inspections
+    # 5. Phase 6D & Pre-Staging: Infrastructure Health Inspections
     from celery_app import inspect_broker_health, inspect_worker_health
     from services.storage_service import storage_service
     from ws_manager import manager as ws_mgr
+    from core.rate_limiter import rate_limiter
 
     redis_health = inspect_broker_health()
+    rate_limiter_health = rate_limiter.get_health_status()
     worker_health = inspect_worker_health()
     storage_health = storage_service.get_storage_status()
     ws_health = ws_mgr.get_status()
@@ -82,7 +85,7 @@ def get_system_health(
     # Determine overall platform status
     if db_status == "UNAVAILABLE":
         overall_status = "UNAVAILABLE"
-    elif db_latency_ms and db_latency_ms > 1500:
+    elif (db_latency_ms and db_latency_ms > 1500) or rate_limiter_health.get("status") == "UNAVAILABLE":
         overall_status = "DEGRADED"
     else:
         overall_status = "HEALTHY"
@@ -106,6 +109,7 @@ def get_system_health(
                 "latency_ms": redis_health.get("latency_ms"),
                 "details": f"Broker {redis_health['provider']} connection ({redis_health['status']})"
             },
+            "rate_limiter": rate_limiter_health,
             "worker": {
                 "status": worker_health["status"],
                 "mode": worker_health.get("mode"),
@@ -150,5 +154,61 @@ def get_system_health(
             }
         },
         "version": "1.0.0"
+    }
+
+
+@router.get("/readiness")
+def get_infrastructure_readiness(
+    response: Response,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Authenticated deep readiness check for staging/operations validation.
+    Unlike /health/ready (DB-only LB probe preserving fail-open web serving),
+    this endpoint evaluates DB, Redis broker, Distributed Rate Limiter Redis,
+    and Celery workers together and returns HTTP 503 if distributed staging
+    dependencies are unavailable. Exposes zero secrets.
+    """
+    from celery_app import inspect_broker_health, inspect_worker_health
+    from core.rate_limiter import rate_limiter
+
+    db_ok = True
+    try:
+        db.execute(text("SELECT 1;"))
+    except Exception:
+        db_ok = False
+
+    redis_health = inspect_broker_health()
+    rl_health = rate_limiter.get_health_status()
+    worker_health = inspect_worker_health()
+
+    is_strict_cloud = getattr(settings, "ENVIRONMENT", "").lower() in ("production", "staging")
+    redis_required = is_strict_cloud or bool(settings.REDIS_URL)
+
+    checks = {
+        "database": "CONNECTED" if db_ok else "DISCONNECTED",
+        "redis_broker": redis_health.get("status", "UNKNOWN"),
+        "rate_limiter": rl_health.get("status", "UNKNOWN"),
+        "celery_worker": worker_health.get("status", "UNKNOWN"),
+        "environment": settings.ENVIRONMENT,
+    }
+
+    ready = db_ok
+    if redis_required:
+        if redis_health.get("status") != "HEALTHY":
+            ready = False
+        if rl_health.get("enabled") and rl_health.get("status") != "HEALTHY":
+            ready = False
+    if not settings.CELERY_TASK_ALWAYS_EAGER and worker_health.get("status") not in ("HEALTHY",):
+        ready = False
+
+    if not ready:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+    return {
+        "status": "READY" if ready else "NOT_READY",
+        "checks": checks,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
     }
 
