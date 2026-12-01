@@ -16,8 +16,8 @@ This runbook defines the exact, step-by-step procedure for executing and verifyi
 ### Core Operational Principles:
 - **Transaction Safety**: All DDL commands in the migration script are wrapped in an explicit `BEGIN ... COMMIT;` block. Any syntax error, constraint conflict, or permission failure immediately triggers an automatic transaction abort, preventing partial or corrupt policy states.
 - **Idempotency**: All policies are created with `DROP POLICY IF EXISTS ...; CREATE POLICY ...;`. The migration can be executed repeatedly without failing or duplicating rules.
-- **Dual-Layer Defense**: Application-layer `org_id` filtering in SQLAlchemy remains the primary isolation layer; database-layer RLS acts as an independent defense-in-depth shield against direct PostgREST exposure, accidental query omission, or SQL injection.
-- **Backend Continuity**: The migration explicitly grants `service_role_all` on all tables to role `service_role` and preserves `rolbypassrls = true` for `postgres`, ensuring zero disruption to FastAPI background tasks, Celery workers, and connection pools.
+- **Clearly Bounded Defense Layers**: Application-layer RBAC and SQLAlchemy `org_id` filtering remain the **only active tenant isolation boundary for FastAPI backend queries** while connecting via Supabase `postgres` (`BYPASSRLS` under Supabase defaults — verify live on staging `pg_roles`); database-layer PostgreSQL RLS protects against direct Supabase PostgREST (`anon`/`authenticated`) exposure and role-switched queries. See `docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md` for future backend `NOBYPASSRLS` enforcement.
+- **Backend Continuity**: The migration explicitly defines `service_role_all` policies on all protected tables (including `sessions`, `otp_challenges`, and `alembic_version`) and uses `ENABLE ROW LEVEL SECURITY` (without blind `FORCE ROW LEVEL SECURITY`), preserving FastAPI background tasks, Celery workers, and Alembic operations.
 
 ---
 
@@ -99,14 +99,13 @@ psql "$STAGING_DATABASE_URL" -v ON_ERROR_STOP=1 -f docs/proposed_migrations/2026
 *If any error occurs, psql halts immediately with non-zero exit code and the entire script rolls back cleanly.*
 
 ### Step 9: Verify Policy Inventory
-Verify that all 50 tables have RLS enabled and policies are populated:
-```bash
+# Verify all 50 application tables + alembic_version have RLS enabled:
 psql "$STAGING_DATABASE_URL" -c "
 SELECT count(*) AS rls_enabled_tables 
 FROM pg_tables 
 WHERE schemaname = 'public' AND rowsecurity = true;
 "
-# Expected: 50
+# Expected: 51 (50 application tables + alembic_version)
 
 psql "$STAGING_DATABASE_URL" -c "
 SELECT schemaname, tablename, count(policyname) AS policy_count 
@@ -122,7 +121,7 @@ Execute the dedicated PostgreSQL RLS integration test suite against the staging 
 ```bash
 export POSTGRES_TEST_URL="$STAGING_DATABASE_URL"
 python -m pytest backend/tests/test_postgresql_rls_validation.py -v --tb=short
-# Expected: 15 passed, 0 failed, 0 errors
+# Expected: 17 passed, 0 failed, 0 errors
 ```
 
 ### Step 11: Verify Tenant Isolation Invariant (Tenant A vs Tenant B)
@@ -252,7 +251,7 @@ Record the migration date, staging project reference, test run output, and opera
 
 | Symptom / Failure Mode | Root Cause | Immediate Action |
 |---|---|---|
-| Backend returns `500 Internal Server Error` on entity queries | SQLAlchemy connection pool is not passing `service_role` credentials or `BYPASSRLS` is disabled. | Verify `DATABASE_URL` connects as `postgres` or `service_role`. Re-execute `GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;`. |
-| PostgREST returns 0 rows for valid tenant user | User JWT token missing `app_metadata.org_id` claim, causing `current_org_id()` to return NULL. | Inspect JWT payload in client. Verify user profile has `org_id` populated; helper function will fallback to database profile lookup. |
+| Backend returns `500 Internal Server Error` on entity queries | `DATABASE_URL` connects via an unexpected unprivileged role without `BYPASSRLS` or table grants while lacking tenant context. | Inspect `SELECT current_user, rolbypassrls FROM pg_roles WHERE rolname = current_user;` on staging DB. Verify `DATABASE_URL` uses the expected `postgres` role or apply the dedicated `NOBYPASSRLS` architecture (`docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md`). |
+| PostgREST returns 0 rows for valid `authenticated` user | User JWT token lacks `app_metadata.org_id` claim, so `current_org_id()` intentionally fails closed (`NULL`). Note: `supabase_admin.py` does not currently stamp `app_metadata.org_id` because AGENTGUARD uses FastAPI rather than direct client PostgREST. | Keep data access routed through FastAPI API, or populate server-controlled `app_metadata.org_id` via Supabase Auth Admin/hooks if PostgREST access is intentionally needed. |
 | Migration aborts with `ERROR: relation "..." does not exist` | Alembic baseline has not been applied to staging database before executing RLS migration. | Run `alembic upgrade head` first to create all 50 tables, then re-execute RLS script. |
 | Catastrophic application failure / widespread query degradation | Unanticipated RLS policy conflict with third-party service. | Execute immediate rollback: `psql "$STAGING_DATABASE_URL" -f docs/proposed_migrations/20261125010000_idempotent_defense_in_depth_rls_rollback.sql`. Application-layer security remains active. |

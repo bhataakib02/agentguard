@@ -19,7 +19,13 @@ Following the final independent PostgreSQL security review, isolated PostgreSQL 
 6. **Anti-GUC Spoofing & PostgREST Identity (`SECURITY INVOKER`)**: Helper functions `public.current_org_id()` and `public.is_super_admin()` use `SECURITY INVOKER` (avoiding caller privilege escalation) and resolve PostgREST tenant identity strictly from verified JWT claims (`app_metadata ->> 'org_id'`).
 7. **Type-Safe Notification Policy**: Added explicit cast `auth.uid()::text` to reconcile `users.auth_user_id` (`VARCHAR`) with `auth.uid()` (`UUID`).
 
-**Validation Status**: All 15/15 tests in `backend/tests/test_postgresql_rls_validation.py` passed green on real PostgreSQL 17. Rollback and idempotency roundtrips have been 100% verified. Live production Supabase catalog was audited across all 50 tables with 100% compatibility.
+**Validation Status**: 15 RLS invariants were previously validated on an isolated PostgreSQL 17 Docker container (two new tests `test_16` and `test_17` added at Checkpoints 1.5/1.6 await live staging execution; `backend/tests/test_postgresql_rls_validation.py` now has **17** tests). Live production Supabase catalog was audited across 50 tables prior to staging setup, while **cloud staging RLS execution has not yet occurred**.
+
+> [!IMPORTANT]
+> **Security Boundary Distinction**:
+> 1. **PostgREST Roles (`anon` / `authenticated`)**: Protected by PostgreSQL RLS and privilege revocations in `20261125010000_idempotent_defense_in_depth_rls.sql`.
+> 2. **FastAPI Runtime Isolation**: Protected by FastAPI authorization dependencies and explicit SQLAlchemy `org_id` filters.
+> 3. **Current Backend DB Role (`postgres`)**: Under Supabase defaults (`rolbypassrls = true` and table ownership — verify live via `pg_roles`), PostgreSQL RLS does **not** constrain current FastAPI/Celery SQLAlchemy queries. See `docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md` for future `NOBYPASSRLS` enforcement.
 
 **Next Milestone**: Execution of the controlled staging rollout following [SECURITY_MIGRATION_RUNBOOK.md](file:///d:/AGENTGUARD/docs/security/SECURITY_MIGRATION_RUNBOOK.md). Under strict safety rules, production Supabase remains completely untouched.
 
@@ -34,7 +40,7 @@ Following the final independent PostgreSQL security review, isolated PostgreSQL 
 | 3 | `agent_relationships` | Checked only `parent_agent_id`, allowing cross-tenant child linking | Policy enforces `EXISTS (parent_agent IN tenant) AND EXISTS (child_agent IN tenant)`. | **REMEDIATED** |
 | 4 | `sessions` | Tenant peers could select colleague JWT/refresh tokens | Revoked all direct access (`REVOKE ALL ON sessions FROM anon, authenticated`). Service role exclusive. | **REMEDIATED** |
 | 5 | `decisions` | Asymmetric `WITH CHECK` blocked human decisions; allowed mismatch | Symmetrically checks human and agent decisions; enforces single-tenant alignment when both are populated. | **REMEDIATED** |
-| 6 | GUC Spoofing | Untrusted users could run `SET app.is_super_admin = 'true'` | `current_org_id()` and `is_super_admin()` evaluate GUCs only if `CURRENT_USER IN ('postgres', 'service_role')`. PostgREST uses verified JWT / DB profile. | **REMEDIATED** |
+| 6 | GUC Spoofing | Untrusted users could run `SET app.is_super_admin = 'true'` | `current_org_id()` and `is_super_admin()` evaluate GUCs only if `CURRENT_USER IN ('postgres', 'service_role')`. PostgREST (`authenticated`) resolves strictly from verified JWT `app_metadata` (`SECURITY INVOKER`). | **REMEDIATED** |
 
 ---
 

@@ -4,17 +4,18 @@
 
 AGENTGUARD enforces a zero-trust, multi-layered tenant isolation model. The primary isolation boundary is enforced at the **application layer** in the FastAPI backend routers and SQLAlchemy queries, while the secondary, defense-in-depth boundary is enforced at the **database engine layer** using PostgreSQL Row Level Security (RLS) and PostgREST role privilege hardening.
 
-This dual-layer architecture guarantees that even in the catastrophic event of an application logic defect, an unvetted SQL query, or an insecure PostgREST direct endpoint exposure, database rows belonging to Tenant A remain cryptographically and logically inaccessible to Tenant B.
+This dual-layer architecture clearly separates two distinct boundaries:
+1. **Primary Boundary (Current Runtime Backend)**: FastAPI routers, `get_current_user` / `get_authenticated_entity`, and SQLAlchemy `org_id` filters enforce tenant isolation on application REST/WebSocket/Celery requests. Because the runtime pool currently connects via Supabase's `DATABASE_URL` (`postgres` role), PostgreSQL RLS does **not** currently constrain backend SQLAlchemy queries.
+2. **Defense-in-Depth Perimeter (PostgREST / Direct DB Clients)**: PostgreSQL RLS policies and PostgREST role privilege revocations constrain Supabase `anon` and `authenticated` roles against direct data API exposure or leaked JWTs. *(See `docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md` for the future `NOBYPASSRLS` backend role design.)*
 
 ```
-                           [ Incoming Request ]
+                           [ Incoming FastAPI Request ]
                                    │
                                    ▼
                    ┌───────────────────────────────┐
                    │  FastAPI Authentication Gate  │
-                   │  - JWT Verification           │
-                   │  - API Key Scopes Check       │
-                   │  - Tenant Membership Binding  │
+                   │  - JWT / API Key / Machine    │
+                   │  - Verified DB User / Agent   │
                    └───────────────┬───────────────┘
                                    │
                                    ▼
@@ -27,17 +28,20 @@ This dual-layer architecture guarantees that even in the catastrophic event of a
                                    │
                                    ▼
                    ┌───────────────────────────────┐
-                   │  Database Connection Pool     │
-                   │  - SET LOCAL app.curr_org_id  │
-                   │  - Scoped to Transaction      │
-                   └───────────────┬───────────────┘
+                   │  Current Backend Connection   │
+                   │  - Connects via DATABASE_URL  │
+                   │    (postgres / BYPASSRLS)     │
+                   │  - Does NOT run SET LOCAL yet │
+                   └───────────────────────────────┘
+
+        [ Direct Supabase PostgREST (`anon` / `authenticated`) ]
                                    │
                                    ▼
                    ┌───────────────────────────────┐
                    │  Layer 2: Engine RLS Defense  │
-                   │  - Direct org_id RLS policies │
-                   │  - Parent-child subquery joins│
-                   │  - Revoked PostgREST direct   │
+                   │  - SECURITY INVOKER helpers   │
+                   │  - app_metadata JWT claims    │
+                   │  - Revoked sensitive tables   │
                    └───────────────────────────────┘
 ```
 
@@ -104,48 +108,56 @@ $$;
    This would instantly grant cross-tenant read/write access.
 2. **PostgREST Disconnect**: PostgREST sets `request.jwt.claims` and `auth.uid()`, but does **not** execute `SET app.current_org_id`. As a result, direct PostgREST calls evaluate `current_org_id()` to `NULL`, returning 0 rows for legitimate users.
 
-### The Hardened Dual-Resolution Architecture
-To resolve both GUC spoofing and PostgREST compatibility:
+### The Remediated Role-Scoped Architecture (`20261125010000_idempotent_defense_in_depth_rls.sql`)
+To resolve both GUC spoofing and infinite recursion on `public.users`, the authoritative migration removes `SECURITY DEFINER`, rejects `user_metadata` completely, eliminates recursive `public.users` lookups, and restricts `app.current_org_id` / `app.is_super_admin` GUC resolution strictly to `CURRENT_USER IN ('postgres', 'service_role')`:
 ```sql
 CREATE OR REPLACE FUNCTION public.current_org_id()
 RETURNS uuid
 LANGUAGE sql
 STABLE
+SET search_path = public, auth, pg_temp
 AS $$
-    -- 1. If PostgREST request, resolve tenant from verified JWT claim or user profile
-    SELECT COALESCE(
-        -- PostgREST app_metadata or user_metadata claim
-        nullif(current_setting('request.jwt.claims', true)::jsonb -> 'app_metadata' ->> 'org_id', '')::uuid,
-        -- Fallback to authoritative database profile lookup via auth.uid()
-        (SELECT org_id FROM public.users WHERE auth_user_id = auth.uid() OR id = auth.uid() LIMIT 1),
-        -- Backend transaction-scoped local setting (SET LOCAL)
-        nullif(current_setting('app.current_org_id', true), '')::uuid
-    );
+    SELECT CASE
+        WHEN CURRENT_USER IN ('postgres', 'service_role') THEN
+            COALESCE(
+                nullif(current_setting('app.current_org_id', true), '')::uuid,
+                nullif((nullif(current_setting('request.jwt.claims', true), ''))::jsonb -> 'app_metadata' ->> 'org_id', '')::uuid
+            )
+        WHEN CURRENT_USER = 'authenticated' THEN
+            nullif((nullif(current_setting('request.jwt.claims', true), ''))::jsonb -> 'app_metadata' ->> 'org_id', '')::uuid
+        ELSE NULL
+    END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.is_super_admin()
 RETURNS boolean
 LANGUAGE sql
 STABLE
+SET search_path = public, auth, pg_temp
 AS $$
-    -- Check verified JWT claim or authoritative database profile role
-    SELECT COALESCE(
-        (current_setting('request.jwt.claims', true)::jsonb -> 'app_metadata' ->> 'role') = 'SUPER_ADMIN',
-        EXISTS (
-            SELECT 1 FROM public.users 
-            WHERE (auth_user_id = auth.uid() OR id = auth.uid()) 
-              AND role = 'SUPER_ADMIN' 
-              AND status = 'ACTIVE'
-        ),
-        (current_setting('app.is_super_admin', true) = 'true' AND current_user IN ('postgres', 'service_role')),
-        false
-    );
+    SELECT CASE
+        WHEN CURRENT_USER IN ('postgres', 'service_role') THEN
+            COALESCE(
+                current_setting('app.is_super_admin', true) = 'true',
+                ((nullif(current_setting('request.jwt.claims', true), ''))::jsonb -> 'app_metadata' ->> 'role') = 'SUPER_ADMIN',
+                false
+            )
+        WHEN CURRENT_USER = 'authenticated' THEN
+            COALESCE(
+                ((nullif(current_setting('request.jwt.claims', true), ''))::jsonb -> 'app_metadata' ->> 'role') = 'SUPER_ADMIN',
+                false
+            )
+        ELSE false
+    END;
 $$;
 ```
 
 ---
 
-## 5. Connection Pooling & Transaction Scoping
+## 5. Future Connection Pooling & Transaction Scoping Pattern (`NOBYPASSRLS` Target Design)
+
+> [!NOTE]
+> Sections 5 and 6 describe the **target future `NOBYPASSRLS` transaction-scoping pattern** (detailed further in `docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md`). **Current `backend/database.py` and `backend/tasks/` do NOT execute `SET LOCAL app.current_org_id` today** and continue connecting via `DATABASE_URL` (`postgres`).
 
 ### The Connection-Pool Leaking Risk
 In a production deployment using connection pooling (Supavisor / SQLAlchemy `QueuePool`), connections are reused across multiple requests.
@@ -180,12 +192,11 @@ def set_tenant_context(session, transaction, connection):
 
 ## 6. Celery Worker & Asynchronous Task Execution
 
-1. **Tenant-Scoped Workers**:
-   - Webhook workers and report workers receive `org_id` in the task payload.
-   - Upon task inception, the worker opens an explicit database transaction and executes `SET LOCAL app.current_org_id = :org_id`.
-2. **System-Level Scheduled Jobs (Beat)**:
-   - System jobs (expired token purging, daily metrics aggregation) operate across organizations.
-   - Workers connect under `postgres` or `service_role` credentials which possess `BYPASSRLS`.
+1. **Current Implementation (`backend/tasks/`)**:
+   - Celery workers open `SessionLocal()` via `backend/database.py` (`DATABASE_URL`, currently `postgres`) without executing `SET LOCAL app.current_org_id`. Workers enforce tenant scoping in Python task logic (`org_id` filtering and explicit endpoint/delivery ownership checks).
+2. **Future `NOBYPASSRLS` Target Architecture**:
+   - Tenant-scoped workers (`webhook_tasks`, `siem_tasks`, `report_tasks`) resolve target `org_id` and bind transaction-scoped HMAC-verified context under `agentguard_app`.
+   - System maintenance tasks (`cleanup_expired_otp_challenges_task`, `purge_expired_data_task`, `escalate_approvals_task`) run per-org transactions or use a dedicated tightly scoped `agentguard_maintenance` role (see `docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md`).
 
 ---
 

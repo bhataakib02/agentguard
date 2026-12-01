@@ -12,11 +12,12 @@
 
 ## 1. Executive Summary & Defense-in-Depth Rationale
 
-AGENTGUARD employs a **Dual-Layer Multi-Tenant Isolation Architecture**:
-1. **Application Layer (Primary Defense)**: FastAPI dependency injection (`get_current_user`, `get_authenticated_entity`) and SQLAlchemy queries automatically filter records by `org_id`.
-2. **Database Layer (Defense-in-Depth)**: PostgreSQL Row Level Security (RLS) policies enforce mathematical tenant boundaries directly inside the database engine.
+AGENTGUARD employs a **Clearly Bounded Dual-Layer Security Architecture**:
+1. **Application Layer (Active Enforcement for Backend API & Workers)**: FastAPI dependency injection (`get_current_user`, `get_authenticated_entity`), RBAC dependencies, and explicit SQLAlchemy `org_id` filters enforce tenant isolation on FastAPI HTTP, WebSocket, and Celery queries.
+2. **Database Engine Layer (PostgREST Perimeter Defense)**: PostgreSQL Row Level Security (RLS) policies constrain Supabase PostgREST `anon` and `authenticated` roles (and explicit role-switched sessions such as `SET LOCAL ROLE authenticated`), blocking direct unauthorized PostgREST/Data API exposure and revoking access to `sessions`, `otp_challenges`, and `alembic_version`.
 
-If an application route omits an `org_id` WHERE clause, if a SQL injection vector occurs, or if PostgREST endpoints are accidentally exposed, **RLS guarantees zero cross-tenant data leakage** by restricting queries to the caller's verified organization context.
+> [!NOTE]
+> **Backend Role Architectural Boundary**: Because FastAPI and Celery currently connect via `DATABASE_URL` (`postgres` role, which defaults to `rolbypassrls = true` on Supabase and owns all tables — verify live via `pg_roles` once staging is provisioned), **PostgreSQL RLS does NOT enforce tenant isolation on current FastAPI backend queries**. See `docs/security/AGENTGUARD_NOBYPASSRLS_APPLICATION_ROLE_ARCHITECTURE.md` for the planned `NOBYPASSRLS` backend role design.
 
 ---
 
@@ -133,14 +134,14 @@ The migration covers **all 50 tables** in the AGENTGUARD database across 5 disti
 
 A common operational hazard with RLS is accidentally breaking backend Celery workers, async scheduled reports, or FastAPI connection pools.
 
-AGENTGUARD prevents backend disruption through two architectural guarantees:
-1. **Direct Connection PostgreSQL Superuser**: The direct connection string connects as role `postgres`, which carries `rolbypassrls = true` in PostgreSQL.
-2. **Explicit Service Role Policies**: Every table explicitly defines an unrestricted bypass policy for Supabase's `service_role`:
+AGENTGUARD avoids breaking Alembic/pre-auth/Celery workflows under the current single-role model through two boundaries (verify actual flags on staging `pg_roles` once provisioned):
+1. **Owner / `BYPASSRLS` Backend Connection (`postgres`)**: The direct `DATABASE_URL` typically connects as `postgres` (table owner and `rolbypassrls = true` under Supabase defaults). Consequently, FastAPI and Celery continue operating without requiring `SET LOCAL app.current_org_id`, **while relying on FastAPI application-layer isolation rather than engine RLS**.
+2. **Explicit Service Role Policies**: Every RLS-protected table explicitly defines an unrestricted policy for Supabase's `service_role`:
    ```sql
    CREATE POLICY service_role_all_<table_name> ON public.<table_name>
        FOR ALL TO service_role USING (true) WITH CHECK (true);
    ```
-This ensures zero interference with background jobs while maintaining strict perimeter RLS for any client-facing query.
+This preserves background worker continuity while locking down PostgREST `anon` and `authenticated` client access (`sessions`, `otp_challenges`, `alembic_version` completely revoked; `provenance_events` validates both `agent_id` and non-null `delegated_agent_id`).
 
 ---
 
@@ -165,13 +166,13 @@ The RLS migration must strictly be executed according to this sequence:
   - Transaction safety: Entire file is wrapped in `BEGIN ... COMMIT;`. Any error triggers instant rollback.
 
 [ Step 5: Post-Execution Catalog Audit ]
-  - Verify RLS enabled on 50 tables:
-    `SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = true;` -> 50.
-  - Verify zero tables with rowsecurity = false.
+  - Verify RLS enabled on all 50 application tables + alembic_version (total 51):
+    `SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = true;` -> 51 (when alembic_version exists).
+  - Verify zero application tables with rowsecurity = false.
 
 [ Step 6: Automated Integration Verification ]
   - Execute: `POSTGRES_TEST_URL="$STAGING_DATABASE_URL" python -m pytest backend/tests/test_postgresql_rls_validation.py -v`.
-  - All 15 tenant isolation and bypass invariant tests must pass.
+  - All 17 tenant isolation, provenance delegation, alembic_version lockdown, and anti-spoofing tests must pass.
 ```
 
 ---

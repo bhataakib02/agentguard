@@ -85,11 +85,11 @@ Before provisioning any cloud service, the release engineer must generate distin
   - [ ] Run `pg_dump -Fc` to create `staging_pre_rls.dump`.
 - [ ] Apply Idempotent Defense-in-Depth RLS:
   - [ ] Execute `docs/proposed_migrations/20261125010000_idempotent_defense_in_depth_rls.sql`.
-  - [ ] Verify RLS enabled on all 50 tables (`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = true;` -> 50).
+  - [ ] Verify RLS enabled on all 50 application tables + `alembic_version` (`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = true;` -> 51).
   - [ ] Execute RLS integration tests: `python -m pytest backend/tests/test_postgresql_rls_validation.py`.
 - [ ] Verify PostgREST privilege hardening:
   - [ ] Confirm `anon` and `authenticated` roles cannot truncate tables.
-  - [ ] Confirm `public.sessions` and `public.otp_challenges` have zero client permissions.
+  - [ ] Confirm `public.sessions`, `public.otp_challenges`, and `public.alembic_version` have zero client permissions.
 
 ---
 

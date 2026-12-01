@@ -121,13 +121,13 @@ echo "Pre-RLS snapshot created: staging_pre_rls_backup.dump"
 # 2. Apply RLS Migration (wrapped in transaction)
 psql "$STAGING_DATABASE_URL" -v ON_ERROR_STOP=1 -f ../docs/proposed_migrations/20261125010000_idempotent_defense_in_depth_rls.sql
 
-# 3. Verify all 50 tables have RLS enabled
+# 3. Verify all 50 application tables + alembic_version have RLS enabled
 psql "$STAGING_DATABASE_URL" -c "
 SELECT count(*) AS rls_enabled_tables 
 FROM pg_tables 
 WHERE schemaname = 'public' AND rowsecurity = true;
 "
-# Expected output: 50
+# Expected output: 51 (50 application tables + alembic_version)
 
 # 4. Verify helper functions exist and have execution grants
 psql "$STAGING_DATABASE_URL" -c "
@@ -146,7 +146,7 @@ Validate tenant boundary enforcement against live staging PostgreSQL:
 export POSTGRES_TEST_URL="$STAGING_DATABASE_URL"
 python -m pytest tests/test_postgresql_rls_validation.py -v --tb=short
 
-# Expected output: 15 passed, 0 failed, 0 errors
+# Expected output: 17 passed, 0 failed, 0 errors
 ```
 
 ---

@@ -16,7 +16,7 @@
 
 1. Verify `DATABASE_URL` hostname contains the **dedicated staging Supabase ref** and does **NOT** match production ref `xjragvyzlailmtfwjfnm` or any `agentguard-prod` / `db.agentguard.io` hostname (`backend/database.py` `validate_test_database_target` & `backend/config.py` staging check).
 2. Confirm staging PostgreSQL schema is clean (or freshly snapshotted/backed up) before DDL execution.
-3. Verify operator execution shell has `alembic>=1.13.2`, `sqlalchemy>=2.0.0`, and `psycopg2-binary>=2.9.0` installed (since `alembic` is not listed in `backend/requirements.txt`).
+3. Verify operator execution shell has `alembic>=1.13.0`, `sqlalchemy>=2.0.0`, and `psycopg2-binary>=2.9.0` installed (now also included in `backend/requirements.txt`).
 4. Keep `AUTO_BOOTSTRAP_DB=false` across `agentguard-staging-backend`, `agentguard-staging-worker`, and `agentguard-staging-beat`.
 
 ### 1.2 Step-by-Step Migration & Schema Validation
@@ -30,13 +30,13 @@
    - Execute `docs/proposed_migrations/20261125010000_idempotent_defense_in_depth_rls.sql` inside its `BEGIN; ... COMMIT;` transaction using Supabase SQL Editor or `psql` against the staging database.
    - Re-run the same SQL once more to verify idempotency (`DROP POLICY IF EXISTS` before `CREATE POLICY`).
 3. **PostgreSQL Metadata & Privilege Verification**:
-   - Query `pg_class` joined with `pg_namespace` (`nspname = 'public'`) to verify `relrowsecurity = true` on all **50** application tables (note: `relforcerowsecurity` will be `false` because the script uses `ENABLE ROW LEVEL SECURITY` rather than `FORCE ROW LEVEL SECURITY`).
+   - Query `pg_class` joined with `pg_namespace` (`nspname = 'public'`) to verify `relrowsecurity = true` on all **50** application tables plus `alembic_version` (**51** total tables with RLS enabled; note `relforcerowsecurity` remains `false` because the script intentionally uses `ENABLE ROW LEVEL SECURITY` rather than `FORCE ROW LEVEL SECURITY`).
    - Verify helper functions `public.current_org_id()` and `public.is_super_admin()` exist with `SET search_path = public, auth, pg_temp`.
    - Verify `anon` has **0** privileges across all `public` tables (`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon`).
-   - Verify `authenticated` has **0** privileges on `public.sessions` and `public.otp_challenges`, **0** `UPDATE`/`DELETE` privileges on `public.audit_logs`, and **0** `TRUNCATE`/`REFERENCES`/`TRIGGER` privileges on all `public` tables.
+   - Verify `authenticated` has **0** privileges on `public.sessions`, `public.otp_challenges`, and `public.alembic_version`, **0** `UPDATE`/`DELETE` privileges on `public.audit_logs`, and **0** `TRUNCATE`/`REFERENCES`/`TRIGGER` privileges on all `public` tables.
 4. **Live Staging RLS Role & Test Suite Execution (`backend/tests/test_postgresql_rls_validation.py`)**:
-   - Execute all **15** tests in `backend/tests/test_postgresql_rls_validation.py` by exporting `POSTGRES_TEST_URL` pointing to a **dedicated non-production test schema or isolated staging DB snapshot** (never production, and cleaning up synthetic rows afterward).
-   - Verify direct SQL enforcement under `SET LOCAL ROLE authenticated` with simulated `request.jwt.claims` (`app_metadata.org_id`), confirming cross-tenant isolation, polymorphic `decisions` checks, dual-agent `agent_relationships` checks, `notifications` per-user isolation, `audit_logs` immutability, `sessions`/`otp_challenges` blocking, and `ALTER DEFAULT PRIVILEGES` inheritance.
+   - Execute all **17** tests in `backend/tests/test_postgresql_rls_validation.py` by exporting `POSTGRES_TEST_URL` pointing to a **dedicated non-production test schema or isolated staging DB snapshot** (never production, and cleaning up synthetic rows afterward).
+   - Verify direct SQL enforcement under `SET LOCAL ROLE authenticated` with simulated `request.jwt.claims` (`app_metadata.org_id`), confirming cross-tenant isolation, polymorphic `decisions` checks, dual-agent `agent_relationships` and `provenance_events` (`delegated_agent_id`) checks, `notifications` per-user isolation, `audit_logs` immutability, `sessions`/`otp_challenges`/`alembic_version` blocking, and `ALTER DEFAULT PRIVILEGES` inheritance. Also inspect `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles` directly on live staging DB rather than inferring role privileges.
 5. **Rollback Readiness Check**:
    - Confirm `docs/proposed_migrations/20261125010000_idempotent_defense_in_depth_rls_rollback.sql` is staged on operator workstation for emergency RLS rollback if needed without dropping data.
 
