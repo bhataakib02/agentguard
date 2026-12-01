@@ -38,6 +38,7 @@ export function sanitizePostVerifyRedirect(candidatePath, role = "USER") {
     if (parsed.origin !== "https://agentguard.local") {
       return defaultTarget;
     }
+    decodeURIComponent(parsed.pathname);
     const cleanPath = `${parsed.pathname}${parsed.search}`;
     if (cleanPath === "/verify-email" || cleanPath.startsWith("/verify-email?")) {
       return defaultTarget;

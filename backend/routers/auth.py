@@ -1238,9 +1238,20 @@ def issue_ws_ticket(current_user: models.User = Depends(get_current_user)):
 
 @router.post("/resend-verification")
 def resend_verification_email(req: dict, db: Session = Depends(get_db)):
-    email = req.get("email")
-    if not email:
+    if not isinstance(req, dict):
+        raise HTTPException(status_code=400, detail="Invalid request payload")
+    raw_email = req.get("email")
+    if not isinstance(raw_email, str):
         raise HTTPException(status_code=400, detail="Email is required")
+    email = raw_email.strip().lower()
+    if (
+        not email
+        or len(email) > 254
+        or any(ch.isspace() for ch in email)
+        or email.count("@") != 1
+        or "." not in email.split("@", 1)[1]
+    ):
+        raise HTTPException(status_code=400, detail="Valid email address is required")
 
     user = db.query(models.User).filter(models.User.email == email).first()
 
@@ -1252,12 +1263,15 @@ def resend_verification_email(req: dict, db: Session = Depends(get_db)):
         action="Requested email verification link resend",
         resource="users",
         result="SUCCESS",
-        metadata_json={"email": email}
+        metadata_json={"email": email},
     )
     db.add(audit)
     db.commit()
 
-    return {"status": "SUCCESS", "message": f"Verification email request recorded for {email}"}
+    return {
+        "status": "SUCCESS",
+        "message": "If an unverified account exists for that email address, a verification request has been recorded.",
+    }
 
 
 # ============================================================================

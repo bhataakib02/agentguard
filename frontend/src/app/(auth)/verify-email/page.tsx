@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, Suspense } from "react";
+import React, { useState, useEffect, useRef, Suspense } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -32,6 +32,8 @@ function VerifyEmailContent() {
   const [resendNotice, setResendNotice] = useState<string | null>(null);
   const [resendError, setResendError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState<number>(0);
+  const verificationStartedRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(false);
 
   useEffect(() => {
     let timer: NodeJS.Timeout;
@@ -42,7 +44,15 @@ function VerifyEmailContent() {
   }, [cooldown]);
 
   useEffect(() => {
-    let cancelled = false;
+    isMountedRef.current = true;
+    // React 18 StrictMode double-invokes mount effects; guard against re-parsing after URL scrub
+    // or double-consuming single-use verification tokens/PKCE codes.
+    if (verificationStartedRef.current) {
+      return () => {
+        isMountedRef.current = false;
+      };
+    }
+    verificationStartedRef.current = true;
 
     const completeVerification = async () => {
       const parsed = parseEmailVerificationParams(
@@ -55,12 +65,12 @@ function VerifyEmailContent() {
         window.history.replaceState(null, "", window.location.pathname);
       }
 
-      if (parsed.email) {
+      if (parsed.email && isMountedRef.current) {
         setEmail(parsed.email);
       }
 
       if (parsed.status === "ERROR") {
-        if (!cancelled) {
+        if (isMountedRef.current) {
           setUiState("ERROR");
           setStatusMessage(
             parsed.message || "The email verification link is invalid or expired."
@@ -70,7 +80,7 @@ function VerifyEmailContent() {
       }
 
       if (parsed.status === "MISSING") {
-        if (!cancelled) {
+        if (isMountedRef.current) {
           setUiState("MISSING");
           setStatusMessage(
             "No verification token was found in this link. Open the verification email from your inbox or request a fresh link below."
@@ -128,6 +138,7 @@ function VerifyEmailContent() {
         }
 
         let resolvedRole = "USER";
+        let hasSyncedSession = false;
         if (verifiedSessionToken && verifiedEmail) {
           try {
             const backendProfile = await fetchApi("/auth/login", {
@@ -140,24 +151,35 @@ function VerifyEmailContent() {
                 auth_user_id: verifiedUserId,
               }),
             });
-            const finalToken = backendProfile?.access_token || verifiedSessionToken;
-            document.cookie = `agentguard_token=${finalToken}; path=/; max-age=86400; SameSite=Lax`;
-            localStorage.setItem("agentguard_token", finalToken);
-            resolvedRole = backendProfile?.role || "USER";
+            const finalToken = backendProfile?.access_token;
+            if (finalToken) {
+              const secureAttr =
+                window.location.protocol === "https:" ? "; Secure" : "";
+              document.cookie = `agentguard_token=${finalToken}; path=/; max-age=86400; SameSite=Lax${secureAttr}`;
+              localStorage.setItem("agentguard_token", finalToken);
+              resolvedRole = backendProfile?.role || "USER";
+              hasSyncedSession = true;
+            }
           } catch {
-            // Keep existing Supabase verification state even if backend profile sync must happen on next sign-in
+            hasSyncedSession = false;
           }
         }
 
-        if (!cancelled) {
+        if (isMountedRef.current) {
           if (verifiedEmail) setEmail(verifiedEmail);
-          const safeDest = sanitizePostVerifyRedirect(parsed.nextPath, resolvedRole);
+          const safeDest = hasSyncedSession
+            ? sanitizePostVerifyRedirect(parsed.nextPath, resolvedRole)
+            : "/login?verified=true";
           setRedirectTarget(safeDest);
           setUiState("SUCCESS");
-          setStatusMessage("Your email address has been verified cleanly.");
+          setStatusMessage(
+            hasSyncedSession
+              ? "Your email address has been verified cleanly."
+              : "Your email address has been verified. Please sign in to continue."
+          );
         }
       } catch (err: any) {
-        if (!cancelled) {
+        if (isMountedRef.current) {
           setUiState("ERROR");
           setStatusMessage(
             err?.message || "Verification failed: link may be invalid or expired."
@@ -169,7 +191,7 @@ function VerifyEmailContent() {
     completeVerification();
 
     return () => {
-      cancelled = true;
+      isMountedRef.current = false;
     };
   }, []);
 
@@ -191,13 +213,14 @@ function VerifyEmailContent() {
       await fetchApi("/auth/resend-verification", {
         method: "POST",
         body: JSON.stringify({ email: cleanEmail }),
-      }).catch(() => null);
+      });
 
+      const siteOrigin = getSiteUrl().replace(/\/+$/, "");
       const { error: resendErr } = await supabase.auth.resend({
         type: "signup",
         email: cleanEmail,
         options: {
-          emailRedirectTo: `${getSiteUrl()}/verify-email`,
+          emailRedirectTo: `${siteOrigin}/verify-email`,
         },
       });
       if (resendErr) {

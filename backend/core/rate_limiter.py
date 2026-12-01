@@ -98,6 +98,7 @@ AUTH_CANONICAL_PREFIXES: Tuple[str, ...] = (
     "auth/exchange",
     "auth/callback",
     "auth/verify-reset-token",
+    "auth/resend-verification",
 )
 
 MACHINE_AUTH_CANONICAL_PREFIXES: Tuple[str, ...] = (

@@ -67,17 +67,32 @@ class SimulatePaymentRequest(BaseModel):
     payment_reference: Optional[str] = None
 
 
+def _has_live_gateway_keys() -> bool:
+    """Returns True if any live Stripe or Razorpay credential prefix is configured."""
+    stripe_secret = os.getenv("STRIPE_SECRET_KEY", "").strip()
+    stripe_api_key = os.getenv("STRIPE_API_KEY", "").strip()
+    stripe_pub = os.getenv("STRIPE_PUBLISHABLE_KEY", "").strip()
+    razorpay_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    return (
+        stripe_secret.startswith(("sk_live", "rk_live"))
+        or stripe_api_key.startswith(("sk_live", "rk_live"))
+        or stripe_pub.startswith("pk_live")
+        or razorpay_id.startswith("rzp_live")
+    )
+
+
 def _get_gateway_status() -> Dict[str, Any]:
     stripe_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
     stripe_pub = os.getenv("STRIPE_PUBLISHABLE_KEY", "").strip()
     razorpay_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
     razorpay_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
 
+    stripe_is_live = stripe_key.startswith(("sk_live", "rk_live")) or stripe_pub.startswith("pk_live")
     return {
         "stripe": {
             "configured": bool(stripe_key),
             "publishable_key": stripe_pub or None,
-            "mode": "LIVE" if stripe_key.startswith("sk_live") else ("SANDBOX" if stripe_key else "NOT_CONFIGURED")
+            "mode": "LIVE" if stripe_is_live else ("SANDBOX" if stripe_key else "NOT_CONFIGURED")
         },
         "razorpay": {
             "configured": bool(razorpay_id and razorpay_secret),
@@ -96,9 +111,7 @@ def _is_billing_simulation_allowed() -> bool:
     if raw_env not in ALLOWED_BILLING_SIMULATION_ENVS:
         return False
 
-    stripe_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
-    razorpay_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
-    if stripe_key.startswith("sk_live") or razorpay_id.startswith("rzp_live"):
+    if _has_live_gateway_keys():
         return False
 
     toggle = os.getenv("BILLING_SIMULATION_ENABLED", "").strip().lower()
@@ -115,11 +128,16 @@ def _validate_sandbox_base_url(candidate: str, env_name: str) -> Optional[str]:
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path:
+        return None
     host_lower = (parsed.hostname or "").lower()
-    if not host_lower or host_lower == "app.agentguard.dev":
+    if not host_lower or host_lower == "app.agentguard.dev" or host_lower.endswith(".agentguard.dev"):
         return None
-    if env_name == "staging" and any(marker in host_lower for marker in _PROD_HOST_MARKERS):
-        return None
+    if env_name == "staging":
+        if parsed.scheme != "https" and host_lower not in ("localhost", "127.0.0.1"):
+            return None
+        if any(marker in host_lower for marker in _PROD_HOST_MARKERS):
+            return None
     return cleaned
 
 
@@ -208,11 +226,19 @@ def create_checkout_session(
     Creates a payment checkout session for plan upgrade or license renewal.
     Uses real Stripe/Razorpay if configured; provides secure deterministic sandbox checkout if unconfigured.
     """
-    plan = db.query(models.Plan).filter(models.Plan.id == req.plan_id.upper()).first()
+    normalized_plan_id = req.plan_id.strip().upper()
+    plan = db.query(models.Plan).filter(models.Plan.id == normalized_plan_id).first()
     if not plan:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Plan '{req.plan_id}' does not exist."
+        )
+
+    env_name = (getattr(settings, "ENVIRONMENT", None) or "").strip().lower()
+    if env_name == "staging" and _has_live_gateway_keys():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Live payment gateway keys are prohibited in the staging environment."
         )
 
     gateway = req.gateway.lower()
@@ -248,9 +274,10 @@ def create_checkout_session(
 
 
 def _is_billing_verification_mandatory(webhook_secret: str) -> bool:
-    """Requires strict webhook signature verification in production, staging, or when enabled."""
-    env_name = getattr(settings, "ENVIRONMENT", "production").lower()
-    is_strict_cloud = env_name in ("production", "staging")
+    """Requires strict webhook signature verification outside explicit dev/local/test environments."""
+    env_name = (getattr(settings, "ENVIRONMENT", None) or "").strip().lower()
+    is_explicit_dev_or_test = env_name in ("development", "dev", "local", "test", "testing")
+    is_strict_cloud = not is_explicit_dev_or_test
     return (
         is_strict_cloud
         or bool(webhook_secret)
@@ -479,6 +506,8 @@ def simulate_sandbox_payment(
     unrecognized environments. Never triggers real Stripe or Razorpay network calls.
     """
     env_name = (getattr(settings, "ENVIRONMENT", None) or "").strip().lower() or "UNKNOWN"
+    normalized_plan_id = req.plan_id.strip().upper()
+    bounded_payment_ref = (req.payment_reference or "").strip()[:128] or None
     if not _is_billing_simulation_allowed():
         logger.warning(
             f"[Billing] Blocked payment simulation attempt in environment='{env_name}' by user_id={current_user.id}"
@@ -489,11 +518,11 @@ def simulate_sandbox_payment(
             actor_type="USER",
             actor_id=str(current_user.id),
             action="SIMULATED_PAYMENT_DENIED",
-            resource=f"license:{req.plan_id.upper()}",
+            resource=f"license:{normalized_plan_id}",
             result="DENIED",
             metadata_json={
                 "environment": env_name,
-                "plan_id": req.plan_id.upper(),
+                "plan_id": normalized_plan_id,
                 "reason": "Simulated billing is disabled in this environment",
             },
         )
@@ -508,7 +537,7 @@ def simulate_sandbox_payment(
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
 
-    plan = db.query(models.Plan).filter(models.Plan.id == req.plan_id.upper()).first()
+    plan = db.query(models.Plan).filter(models.Plan.id == normalized_plan_id).first()
     if not plan:
         raise HTTPException(status_code=404, detail=f"Plan '{req.plan_id}' does not exist")
 
@@ -523,7 +552,7 @@ def simulate_sandbox_payment(
             "simulation": True,
             "environment": env_name,
             "actor_email": str(current_user.email),
-            "payment_reference": req.payment_reference,
+            "payment_reference": bounded_payment_ref,
         },
     )
 

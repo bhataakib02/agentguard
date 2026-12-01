@@ -80,7 +80,7 @@ app = FastAPI(
 #       -> CORSMiddleware (wraps RateLimitingMiddleware so 429/503 keep CORS)
 #         -> RateLimitingMiddleware (innermost)
 from core.rate_limiter import RateLimitingMiddleware
-from core.security_middleware import AgentGuardTrustedHostMiddleware, SecurityHeadersMiddleware
+from core.security_middleware import AgentGuardTrustedHostMiddleware, SecurityHeadersMiddleware, attach_security_headers
 
 app.add_middleware(RateLimitingMiddleware)
 
@@ -109,10 +109,11 @@ from fastapi.responses import JSONResponse
 async def global_exception_handler(request, exc):
     import logging
     logging.getLogger("agentguard.error").error(f"[Unhandled Error on {request.method} {request.url.path}] {type(exc).__name__}: {exc}")
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         content={"error_type": type(exc).__name__, "error_detail": str(exc)}
     )
+    return attach_security_headers(response, request)
 
 # Mount all domain routers with both /api and /api/v1
 DOMAIN_ROUTERS = [
