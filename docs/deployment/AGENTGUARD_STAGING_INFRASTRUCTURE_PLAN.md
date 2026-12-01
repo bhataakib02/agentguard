@@ -149,7 +149,7 @@ To prevent accidental email leakage or spamming real users from staging:
 2. **Recipient Whitelisting**: Staging email configuration must enforce a recipient domain whitelist:
    - Allowed: `@agentguard.internal`, `@agentguard.io`, and registered staging QA testers.
    - Prohibited: External personal or enterprise domains not explicitly whitelisted.
-3. **Safe Fallback**: If dedicated staging email credentials are not provisioned, staging will run with `EMAIL_PROVIDER=MOCK` or `EMAIL_PROVIDER=NONE`, where OTP codes and invitation links are logged to application audit logs (`models.AuditLog`) for tester retrieval without external network dispatch.
+3. **Safe Fallback**: If dedicated staging email credentials are not provisioned, staging runs with `EMAIL_PROVIDER=MOCK` or `EMAIL_PROVIDER=NONE`. **Important**: OTP codes are intentionally NEVER logged to application logs or `models.AuditLog` (`otp_service.py` / `auth.py`); interactive browser OTP flows require switching temporarily to isolated Mailtrap sandbox SMTP (`EMAIL_PROVIDER=SMTP`) or using seeded/admin test accounts via `/auth/local-login`.
 
 ---
 
@@ -189,15 +189,15 @@ Follow this exhaustive checklist during the staging provisioning and deployment 
 ### Step 6: Defense-in-Depth RLS Migration & Hardening
 - [ ] Follow `AGENTGUARD_STAGING_RLS_MIGRATION_RUNBOOK.md` step-by-step.
 - [ ] Execute `20261125010000_idempotent_defense_in_depth_rls.sql` in staging.
-- [ ] Verify 50 tables have `rowsecurity = true`.
-- [ ] Verify privilege revocation (`TRUNCATE`, `REFERENCES`, `TRIGGER` revoked from `anon` and `authenticated`).
+- [ ] Verify 51 tables (`50` application tables + `alembic_version`) have `rowsecurity = true`.
+- [ ] Verify privilege revocation (`TRUNCATE`, `REFERENCES`, `TRIGGER` revoked from `anon` and `authenticated`; `sessions`, `otp_challenges`, and `alembic_version` completely revoked).
 
 ### Step 7: Staging Automated Test & Verification Suite
-- [ ] Run live RLS test suite: `POSTGRES_TEST_URL="$STAGING_DATABASE_URL" python -m pytest backend/tests/test_postgresql_rls_validation.py -v`.
+- [ ] Run live RLS test suite: `POSTGRES_TEST_URL="$STAGING_DATABASE_URL" python -m pytest backend/tests/test_postgresql_rls_validation.py -v` (`17/17` passed).
 - [ ] Run full regression suite against staging backend.
 - [ ] Verify `/health/live` returns HTTP 200 `ALIVE`.
-- [ ] Verify `/health/ready` returns HTTP 200 `READY`.
-- [ ] Verify `/platform/health` returns accurate staging subsystem statuses.
+- [ ] Verify `/health/ready` returns HTTP 200 `READY` (`database: CONNECTED`).
+- [ ] Verify `/api/system/health` & `/api/system/readiness` return accurate staging subsystem statuses (DB, Redis broker, Rate Limiter, Celery worker).
 
 ### Step 8: Multi-Tenant & Governance Smoke Tests
 - [ ] Register Test Organization A and verify OTP delivery / retrieval.

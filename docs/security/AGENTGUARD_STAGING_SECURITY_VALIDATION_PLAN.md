@@ -35,7 +35,7 @@ This plan tests:
 | **Runtime Auth** | Pre-Flight Execution Gate Token | Submit action to `/api/runtime/authorize` without machine credential | HTTP 401 Unauthorized; gate token is NOT issued | `test_runtime_security_invariants.py::test_01` |
 | **Runtime Auth** | Single-Use Gate Token Replay | Re-submit already consumed gate token to `/api/runtime/execute` | HTTP 403 Forbidden; token invalidation is atomic and immediate | `test_runtime_security_invariants.py::test_08` |
 | **Runtime Auth** | Ed25519 Passport Tamper Detection | Modify payload of agent passport without valid cryptographic key | Verification failure; execution halted | `test_runtime_security_invariants.py::test_12` |
-| **Auth & OTP** | OTP 5-Minute Expiry | Submit verification OTP code after 301 seconds | HTTP 400 Bad Request: "OTP has expired" | `test_authentication_and_otp_flows.py::test_10` |
+| **Auth & OTP** | OTP 10-Minute Expiry | Submit verification OTP code after 601 seconds (`OTP_EXPIRY_MINUTES=10`) | HTTP 400 Bad Request (expired OTP rejected) | `test_authentication_and_otp_flows.py::test_10` |
 | **Auth & OTP** | OTP Single-Use Consumption | Submit identical OTP code twice within validity window | 1st request succeeds; 2nd request returns HTTP 400 (consumed) | `test_authentication_and_otp_flows.py::test_11` |
 | **Auth & OTP** | OTP Brute-Force Rate Limiting | Submit 6 consecutive invalid OTP guesses for a single challenge | 5th attempt exhausts quota; 6th attempt returns HTTP 429 | `test_authentication_and_otp_flows.py::test_12` |
 | **Auth & OTP** | Password Reset & Session Revocation | Reset password via `/api/v1/auth/reset-password` | Password updated; all existing active sessions immediately revoked | `test_authentication_and_otp_flows.py::test_09` |
@@ -53,13 +53,14 @@ This plan tests:
 
 | Component | Target Verification | Verification Method | Pass Criteria |
 |:---|:---|:---|:---|
-| **Backend API** | Liveness Probe | `GET /health/live` | HTTP 200 OK: `{"status": "LIVE"}` |
-| **Backend API** | Readiness Probe | `GET /health/ready` | HTTP 200 OK: `{"database": "CONNECTED", "redis": "CONNECTED"}` |
+| **Backend API** | Liveness Probe | `GET /health/live` | HTTP 200 OK: `{"status": "ALIVE", "process": "RUNNING", ...}` |
+| **Backend API** | DB Readiness Probe | `GET /health/ready` | HTTP 200 OK: `{"status": "READY", "database": "CONNECTED", ...}` (DB-only probe) |
+| **Backend System** | Composite Readiness Probe | `GET /api/system/readiness` (authenticated) | HTTP 200 OK: `database: CONNECTED`, `redis_broker: HEALTHY`, `rate_limiter: HEALTHY`, `celery_worker: HEALTHY` |
 | **PostgreSQL Pool** | Connection Pool Recycling | Execute 50 concurrent SQL queries via FastAPI | Zero connection leaks; pool reuses active connections within limits |
-| **Redis Broker** | Pub/Sub & Key-Value Ping | `redis-cli -u $REDIS_URL ping` | Returns `PONG` within 5ms |
-| **Celery Worker** | Async Task Execution | Dispatch background webhook task via Celery | Task status changes `PENDING -> STARTED -> SUCCESS` in under 2s |
-| **Celery Beat** | Periodic Scheduling | Monitor Celery Beat scheduler logs for 5 minutes | Periodic report generation and cleanup tasks trigger on cron cadence |
-| **Database RLS** | Defense-in-Depth Policy Check | Run catalog query on `pg_tables` in staging | Exactly 50 tables have `rowsecurity = true` |
+| **Redis Broker** | Pub/Sub & Key-Value Ping | Internal Render health / Python `redis.from_url($REDIS_URL).ping()` | Returns `True` (`PONG`); `inspect_broker_health().status == "HEALTHY"` |
+| **Celery Worker** | Async Task Execution | Dispatch background webhook task via Celery | Task completes cleanly on worker without eager fallback |
+| **Celery Beat** | Periodic Scheduling | Monitor Celery Beat scheduler logs | Periodic cleanup/escalation/report tasks trigger on configured intervals |
+| **Database RLS** | Defense-in-Depth Policy Check | Run catalog query on `pg_tables` in staging | 51 tables have `rowsecurity = true` (`50` app tables + `alembic_version`) |
 | **Logging & SIEM** | Zero Secret Exposure | Scan staging backend and worker logs for passwords or keys | Zero plaintext tokens, passwords, or encryption keys in log streams |
 
 ---
@@ -81,13 +82,13 @@ This plan tests:
 
 ```
 [ Day 1: Cloud Provisioning ] ──> [ Day 2: Automated Suites & RLS ] ──> [ Day 3: Chaos & Outage Drills ] ──> [ Sign-Off ]
-  - Supabase Project                - 15 RLS Integration Tests            - Redis Kill Drill (503/fail-closed)   - Security Lead
-  - Render Services (4)             - 28 Rate Limiting Tests              - Database Pooler Drop Drill           - Release Engineer
-  - Vercel Frontend                 - Full 194 Regression Matrix          - Multi-User Concurrency Burst         - QA Lead
+  - Supabase Project                - 17 RLS Integration Tests            - Redis Kill Drill (503/fail-closed)   - Security Lead
+  - Render Services (4)             - 40 Rate Limiting Tests              - Database Pooler Drop Drill           - Release Engineer
+  - Vercel Frontend                 - Full Regression Matrix              - Multi-User Concurrency Burst         - QA Lead
 ```
 
 ### Staging Verification Gate Threshold:
-- **100% Pass Rate** on all 194 automated security regression tests.
+- **100% Pass Rate** across automated regression tests + `17/17` live PostgreSQL RLS tests + `R1`–`R9` real Redis checks (`docs/security/AGENTGUARD_STAGING_EXECUTION_MATRIX.md`).
 - **Zero Cross-Tenant Leaks** across RLS, API, and WebSockets.
 - **Fail-Closed Confirmed** on live authentication routes during Redis outage.
 - **Zero Plaintext Secrets** identified in staging log streams.

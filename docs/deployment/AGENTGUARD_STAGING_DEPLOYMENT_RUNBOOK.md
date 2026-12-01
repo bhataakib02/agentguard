@@ -63,8 +63,9 @@ echo "Staging cryptographic keys generated in memory."
 5. Navigate to **Project Settings -> Database**:
    - Copy **URI Direct connection (Port 5432)**:
      `postgresql://postgres:[STAGING_DB_PASSWORD]@db.[staging-ref].supabase.co:5432/postgres`
-   - Copy **URI Transaction pooler (Port 6543)**:
-     `postgresql://postgres.[staging-ref]:[STAGING_DB_PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true`
+   - Copy **Session Pooler IPv4 (Port 5432)** for runtime API (`psycopg2` compatible):
+     `postgresql://postgres.[staging-ref]:[STAGING_DB_PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require`
+     *(Do NOT append `?pgbouncer=true` — `psycopg2`/`libpq` rejects `pgbouncer` as an invalid DSN query parameter, and `backend/database.py` passes `options=-c search_path=public,extensions`, which works cleanly on Session Pooler port `5432` rather than Transaction Mode `6543`.)*
 
 ---
 
@@ -164,20 +165,21 @@ python -m pytest tests/test_postgresql_rls_validation.py -v --tb=short
    - `agentguard-staging-beat` (Background Worker)
 7. Click **Apply Blueprint**.
 8. Navigate to **Environment Groups -> agentguard-staging-shared**:
-   Inject the staging secrets:
-   - `DATABASE_URL`: `postgresql://postgres.[staging-ref]:[STAGING_DB_PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true`
+   Inject the staging secrets (additionally configure `AGENTGUARD_ALLOW_LOCAL_TOOLS=false`, `AGENTGUARD_ALLOW_LOCAL_SANDBOX=false`, optional `AGENTGUARD_PASSPORT_PRIVATE_KEY`, and test-mode `STRIPE_*` / `RAZORPAY_*` keys if testing live billing webhooks):
+   - `DATABASE_URL`: `postgresql://postgres.[staging-ref]:[STAGING_DB_PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require` (without `?pgbouncer=true`)
    - `SECRET_KEY`: Value of `$STAGING_SECRET_KEY`
    - `LOCAL_AES_MASTER_KEY`: Value of `$STAGING_LOCAL_AES_KEY`
    - `SUPABASE_URL`: `https://[staging-ref].supabase.co`
    - `SUPABASE_PUBLISHABLE_KEY`: `sb_publishable_[staging-anon-key]`
    - `SUPABASE_JWT_SECRET`: `[staging-jwt-secret]`
    - `SUPABASE_SERVICE_ROLE_KEY`: `sb_secret_[staging-service-key]`
-   - `CORS_ORIGINS`: `https://agentguard-staging.vercel.app,https://staging.agentguard.io`
+   - `CORS_ORIGINS`: `https://agentguard-staging.vercel.app` (or comma-separated staging custom domain if provisioned)
    - `TRUSTED_HOSTS`: `agentguard-staging-backend.onrender.com,localhost,127.0.0.1`
    - `EMAIL_PROVIDER`: `MOCK`
    - `ALLOW_LOCAL_LOGIN`: `true`
    - `RATE_LIMIT_ENABLED`: `true`
    - `RATE_LIMIT_STORAGE_BACKEND`: `REDIS`
+   - `BILLING_WEBHOOK_VERIFICATION_MANDATORY`: `true`
 9. Trigger deployment of all 4 services.
 
 ---
@@ -190,15 +192,19 @@ export STAGING_BACKEND_URL="https://agentguard-staging-backend.onrender.com"
 
 # 1. Test basic root status
 curl -s "$STAGING_BACKEND_URL/api/health" | jq .
-# Expected: {"platform": "AGENTGUARD Staging", "status": "RUNNING", ...}
+# Expected: {"platform": "AGENTGUARD", "status": "RUNNING", ...}
 
-# 2. Test deep readiness check (validates DB pooler & Redis connection)
+# 2. Test DB readiness LB probe (database-only check)
 curl -s "$STAGING_BACKEND_URL/health/ready" | jq .
-# Expected: {"status": "READY", "database": "CONNECTED", "redis": "CONNECTED"}
+# Expected: {"status": "READY", "database": "CONNECTED", ...}
 
 # 3. Test liveness check
 curl -s "$STAGING_BACKEND_URL/health/live" | jq .
-# Expected: {"status": "LIVE"}
+# Expected: {"status": "ALIVE", "process": "RUNNING", ...}
+
+# 4. Test authenticated composite readiness gate (DB + Redis + Rate Limiter + Worker)
+curl -s -H "Authorization: Bearer $STAGING_ADMIN_JWT" "$STAGING_BACKEND_URL/api/system/readiness" | jq .
+# Expected: {"status": "READY", "checks": {"database": "CONNECTED", "redis_broker": "HEALTHY", "rate_limiter": "HEALTHY", "celery_worker": "HEALTHY", ...}}
 ```
 
 ---
@@ -285,7 +291,7 @@ If a deployment defect is identified in staging backend or workers:
 | Gate # | Milestone | Sign-Off Criteria | Owner Verification |
 |:---:|:---|:---|:---:|
 | **G1** | Staging Database Isolation | Zero shared connections with production verified via host string. | [ ] |
-| **G2** | Schema & RLS Execution | 50 tables created; RLS enabled on all 50; 15 integration tests pass. | [ ] |
+| **G2** | Schema & RLS Execution | 50 app tables + `alembic_version` created; RLS enabled on 51 (`rowsecurity = true`); 17 RLS integration tests pass (`test_postgresql_rls_validation.py`). | [ ] |
 | **G3** | Render Service Health | Backend, worker, beat, and redis all show green/active status. | [ ] |
 | **G4** | Distributed Rate Limiting | 429 quota exhaustion and 503 fail-closed verified live. | [ ] |
 | **G5** | Vercel Frontend Integration | Staging dashboard renders; login flow connects to staging backend. | [ ] |
