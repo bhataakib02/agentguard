@@ -115,7 +115,7 @@ class Settings:
         # Trusted Hosts Configuration
         trusted_hosts_env = os.getenv("TRUSTED_HOSTS", "")
         if trusted_hosts_env:
-            self.TRUSTED_HOSTS = [h.strip() for h in trusted_hosts_env.split(",") if h.strip()]
+            self.TRUSTED_HOSTS = [h.strip().lower() for h in trusted_hosts_env.split(",") if h.strip()]
         elif is_prod:
             self.TRUSTED_HOSTS = [
                 "localhost",
@@ -134,7 +134,28 @@ class Settings:
                 "testserver",
             ]
         else:
-            self.TRUSTED_HOSTS = ["*"]
+            self.TRUSTED_HOSTS = [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "testserver",
+            ]
+
+        if is_staging and (not self.TRUSTED_HOSTS or any("*" in h for h in self.TRUSTED_HOSTS)):
+            raise RuntimeError(
+                "[AgentGuard Staging Isolation Error] Staging TRUSTED_HOSTS cannot be empty or contain wildcard '*'."
+            )
+
+        if is_prod:
+            if not self.TRUSTED_HOSTS or any("*" in h for h in self.TRUSTED_HOSTS):
+                raise RuntimeError(
+                    "[AgentGuard Production Security Error] Production TRUSTED_HOSTS cannot be empty or contain wildcard '*'."
+                )
+            for host in self.TRUSTED_HOSTS:
+                if "staging" in host.lower():
+                    raise RuntimeError(
+                        f"[AgentGuard Production Isolation Error] Production TRUSTED_HOSTS cannot include staging host '{host}'."
+                    )
 
         if is_staging:
             if not self.CORS_ORIGINS or "*" in self.CORS_ORIGINS:
@@ -162,16 +183,19 @@ class Settings:
                             f"pattern admits prohibited origin '{forbidden_sample}'."
                         )
 
-            if not self.TRUSTED_HOSTS or "*" in self.TRUSTED_HOSTS:
-                raise RuntimeError(
-                    "[AgentGuard Staging Isolation Error] Staging TRUSTED_HOSTS cannot be empty or contain wildcard '*'."
-                )
             for host in self.TRUSTED_HOSTS:
                 host_lower = host.lower().strip()
                 if any(prod_host in host_lower for prod_host in _PROD_HOSTNAMES):
                     raise RuntimeError(
                         f"[AgentGuard Staging Isolation Error] Staging TRUSTED_HOSTS cannot include production host '{host}'."
                     )
+
+        # Sandbox Billing Checkout URL (never falls back to hardcoded external domain in production)
+        self.BILLING_SANDBOX_CHECKOUT_BASE_URL = (
+            os.getenv("BILLING_SANDBOX_CHECKOUT_BASE_URL", "").strip()
+            or os.getenv("FRONTEND_URL", "").strip()
+            or os.getenv("NEXT_PUBLIC_SITE_URL", "").strip()
+        ).rstrip("/")
 
         # Database Connection Pool Settings
         self.DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "10"))

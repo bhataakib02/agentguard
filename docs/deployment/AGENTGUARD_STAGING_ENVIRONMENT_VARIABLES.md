@@ -198,7 +198,9 @@ Service legend: **API** = `agentguard-staging-backend`, **Worker** = `agentguard
 
 | Variable Name | Service | Required | Secret | Safe Staging Value / Default | Source / Generation Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `BILLING_WEBHOOK_VERIFICATION_MANDATORY` | API | **Yes** | No | `true` | **Remediated in Checkpoint 1.5**: `backend/routers/billing.py` now enforces mandatory webhook verification whenever `ENVIRONMENT` is `production` or `staging`, and `render.staging.yaml` explicitly sets `"true"`. |
+| `BILLING_WEBHOOK_VERIFICATION_MANDATORY` | API | **Yes** | No | `true` | **Remediated in Checkpoint 1.5**: `backend/routers/billing.py` enforces mandatory webhook verification in `production`/`staging`, and `render.staging.yaml` sets `"true"`. |
+| `BILLING_SIMULATION_ENABLED` | API | No | No | *(unset -> `true` in staging/dev; strictly forbidden in prod)* | Optional Checkpoint 1.8 flag (`RSK-18`): set `"false"` if disabling `/api/billing/simulate-payment` in staging during Stripe Test Mode QA; production fails closed (`403`) regardless. |
+| `BILLING_SANDBOX_CHECKOUT_BASE_URL` | API | No | No | *(defaults to staging `CORS_ORIGINS` / `FRONTEND_URL`)* | Checkpoint 1.8 validated base origin for `/api/billing/checkout` sandbox fallback (replaces hardcoded `app.agentguard.dev`). |
 | `STRIPE_SECRET_KEY` | API | No | **Yes** | *(unset or `sk_test_...` only)* | Never set `sk_live_...` in staging (`backend/routers/billing.py:49`). |
 | `STRIPE_API_KEY` | API | No | **Yes** | *(unset)* | Alternative check in `backend/routers/integrations.py:44`. |
 | `STRIPE_PUBLISHABLE_KEY` | API | No | No | *(unset or `pk_test_...` only)* | Test mode only (`backend/routers/billing.py:50`). |

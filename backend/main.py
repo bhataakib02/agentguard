@@ -73,13 +73,19 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# AG-SEC-02: Globally distributed, atomic rate limiting across all API endpoints
+# AG-SEC-02 & RSK-16 / RSK-17 Transport & Perimeter Middleware Stack
+# Starlette executes last-added middleware as outermost:
+#   SecurityHeadersMiddleware (outermost -> decorates 200, 400, 429, 500, 503)
+#     -> AgentGuardTrustedHostMiddleware (blocks untrusted Host headers early)
+#       -> CORSMiddleware (wraps RateLimitingMiddleware so 429/503 keep CORS)
+#         -> RateLimitingMiddleware (innermost)
 from core.rate_limiter import RateLimitingMiddleware
+from core.security_middleware import AgentGuardTrustedHostMiddleware, SecurityHeadersMiddleware
+
 app.add_middleware(RateLimitingMiddleware)
 
 # Enable CORS for Next.js frontend with restricted trusted origins
-# Mounted AFTER RateLimitingMiddleware so CORSMiddleware is outermost, ensuring
-# CORS headers are properly attached to all responses including 429 and 503 errors
+# Mounted AFTER RateLimitingMiddleware so CORSMiddleware wraps 429 and 503 responses
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -88,6 +94,14 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+app.add_middleware(
+    AgentGuardTrustedHostMiddleware,
+    allowed_hosts=settings.TRUSTED_HOSTS,
+    www_redirect=False,
+)
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 from fastapi.responses import JSONResponse
 

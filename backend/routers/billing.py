@@ -10,7 +10,9 @@ import hmac
 import hashlib
 import json
 import datetime
+import logging
 import uuid
+from urllib.parse import urlparse
 from typing import Dict, Any, Optional, List
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Request, Header, status
@@ -20,6 +22,25 @@ from database import get_db
 from core.deps import get_current_user, require_admin
 import models
 from config import settings
+
+logger = logging.getLogger("agentguard.billing")
+
+ALLOWED_BILLING_SIMULATION_ENVS = frozenset({
+    "development",
+    "dev",
+    "local",
+    "test",
+    "testing",
+    "staging",
+})
+
+_PROD_HOST_MARKERS = (
+    "agentguard.vercel.app",
+    "agentguard-beta-ten.vercel.app",
+    "agentguard-backend.onrender.com",
+    "agentguard-spfg.onrender.com",
+    "app.agentguard.dev",
+)
 
 router = APIRouter(prefix="/billing", tags=["Billing & Payment Gateways"])
 
@@ -66,6 +87,65 @@ def _get_gateway_status() -> Dict[str, Any]:
     }
 
 
+def _is_billing_simulation_allowed() -> bool:
+    """
+    Fails closed unless ENVIRONMENT is explicitly in the allowed non-production set
+    and no live gateway keys are configured. Production cannot opt in to simulation.
+    """
+    raw_env = (getattr(settings, "ENVIRONMENT", None) or "").strip().lower()
+    if raw_env not in ALLOWED_BILLING_SIMULATION_ENVS:
+        return False
+
+    stripe_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
+    razorpay_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    if stripe_key.startswith("sk_live") or razorpay_id.startswith("rzp_live"):
+        return False
+
+    toggle = os.getenv("BILLING_SIMULATION_ENABLED", "").strip().lower()
+    if toggle in ("false", "0", "no", "off"):
+        return False
+
+    return True
+
+
+def _validate_sandbox_base_url(candidate: str, env_name: str) -> Optional[str]:
+    cleaned = (candidate or "").strip().rstrip("/")
+    if not cleaned or cleaned == "*":
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    host_lower = (parsed.hostname or "").lower()
+    if not host_lower or host_lower == "app.agentguard.dev":
+        return None
+    if env_name == "staging" and any(marker in host_lower for marker in _PROD_HOST_MARKERS):
+        return None
+    return cleaned
+
+
+def _get_sandbox_checkout_base_url() -> str:
+    """Resolves validated sandbox checkout origin without hardcoded external prod URLs."""
+    env_name = (getattr(settings, "ENVIRONMENT", None) or "").strip().lower()
+    candidates: List[str] = [
+        getattr(settings, "BILLING_SANDBOX_CHECKOUT_BASE_URL", ""),
+        os.getenv("BILLING_SANDBOX_CHECKOUT_BASE_URL", ""),
+        os.getenv("FRONTEND_URL", ""),
+        os.getenv("NEXT_PUBLIC_SITE_URL", ""),
+    ]
+    cors_origins = getattr(settings, "CORS_ORIGINS", []) or []
+    if isinstance(cors_origins, list):
+        candidates.extend(cors_origins)
+
+    for candidate in candidates:
+        validated = _validate_sandbox_base_url(str(candidate), env_name)
+        if validated:
+            return validated
+
+    if env_name == "staging":
+        return "https://agentguard-staging.vercel.app"
+    return "http://localhost:3000"
+
+
 @router.get("/gateways")
 def get_payment_gateways(
     current_user: models.User = Depends(get_current_user)
@@ -78,7 +158,7 @@ def get_payment_gateways(
     return {
         "gateways": status_info,
         "default_currency": "USD",
-        "sandbox_simulation_supported": True
+        "sandbox_simulation_supported": _is_billing_simulation_allowed()
     }
 
 
@@ -148,8 +228,13 @@ def create_checkout_session(
         mode = gateway_status["razorpay"]["mode"]
         checkout_url = f"https://api.razorpay.com/v1/checkout/{session_id}"
     else:
-        # Sandbox fallback checkout url
-        checkout_url = f"https://app.agentguard.dev/billing/checkout/sandbox?session_id={session_id}&plan={plan.id}"
+        if not _is_billing_simulation_allowed():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Payment gateway checkout is not configured for this environment."
+            )
+        sandbox_base = _get_sandbox_checkout_base_url()
+        checkout_url = f"{sandbox_base}/billing/checkout/sandbox?session_id={session_id}&plan={plan.id}"
 
     return CheckoutResponse(
         session_id=session_id,
@@ -389,9 +474,36 @@ def simulate_sandbox_payment(
     db: Session = Depends(get_db)
 ):
     """
-    Simulates a successful payment for testing and verification environments.
-    Proves end-to-end plan upgrade, license renewal, and audit event creation.
+    Simulates a payment exclusively in explicitly permitted non-production environments
+    (development, dev, local, test, testing, staging). Fails closed in production and
+    unrecognized environments. Never triggers real Stripe or Razorpay network calls.
     """
+    env_name = (getattr(settings, "ENVIRONMENT", None) or "").strip().lower() or "UNKNOWN"
+    if not _is_billing_simulation_allowed():
+        logger.warning(
+            f"[Billing] Blocked payment simulation attempt in environment='{env_name}' by user_id={current_user.id}"
+        )
+        blocked_audit = models.AuditLog(
+            org_id=current_user.org_id,
+            event_type="BILLING_SIMULATION_BLOCKED",
+            actor_type="USER",
+            actor_id=str(current_user.id),
+            action="SIMULATED_PAYMENT_DENIED",
+            resource=f"license:{req.plan_id.upper()}",
+            result="DENIED",
+            metadata_json={
+                "environment": env_name,
+                "plan_id": req.plan_id.upper(),
+                "reason": "Simulated billing is disabled in this environment",
+            },
+        )
+        db.add(blocked_audit)
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Simulated payments are strictly disabled in this environment.",
+        )
+
     org = db.query(models.Organization).filter(models.Organization.id == current_user.org_id).first()
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
@@ -400,7 +512,20 @@ def simulate_sandbox_payment(
     if not plan:
         raise HTTPException(status_code=404, detail=f"Plan '{req.plan_id}' does not exist")
 
-    license_record = _provision_license(db, org, str(plan.id))
+    license_record = _provision_license(
+        db,
+        org,
+        str(plan.id),
+        actor_type="USER",
+        actor_id=str(current_user.id),
+        extra_metadata={
+            "source": "SIMULATION",
+            "simulation": True,
+            "environment": env_name,
+            "actor_email": str(current_user.email),
+            "payment_reference": req.payment_reference,
+        },
+    )
 
     return {
         "status": "SUCCESS",
@@ -408,43 +533,71 @@ def simulate_sandbox_payment(
         "organization_id": str(org.id),
         "plan_id": str(plan.id),
         "valid_until": license_record.valid_until.isoformat(),
-        "license_status": license_record.status
+        "license_status": license_record.status,
+        "simulation": True,
     }
 
 
-def _provision_license(db: Session, org: models.Organization, plan_id: str, event_id: Optional[str] = None) -> models.License:
-    """Idempotently updates organization plan and extends license validity by 30 days."""
+def _provision_license(
+    db: Session,
+    org: models.Organization,
+    plan_id: str,
+    event_id: Optional[str] = None,
+    actor_type: str = "SYSTEM",
+    actor_id: str = "SYSTEM_BILLING_GATEWAY",
+    extra_metadata: Optional[Dict[str, Any]] = None,
+) -> models.License:
+    """Idempotently updates organization plan, entitlements, and extends license validity by 30 days."""
+    plan_rec = db.query(models.Plan).filter(models.Plan.id == plan_id).first()
     license_rec = db.query(models.License).filter(models.License.org_id == org.id).first()
     new_expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)
+
+    entitlement_fields = {}
+    if plan_rec is not None:
+        entitlement_fields = {
+            "max_users": plan_rec.max_users,
+            "max_ai_agents": plan_rec.max_ai_agents,
+            "max_api_keys": plan_rec.max_api_keys,
+            "max_monthly_api_requests": plan_rec.max_monthly_api_requests,
+            "max_storage_gb": plan_rec.max_storage_gb,
+            "feature_flags": dict(plan_rec.feature_flags or {}),
+        }
 
     if license_rec:
         setattr(license_rec, "plan_id", plan_id)
         setattr(license_rec, "status", "ACTIVE")
         license_rec.valid_until = new_expiry
+        for field_name, field_val in entitlement_fields.items():
+            setattr(license_rec, field_name, field_val)
     else:
         license_rec = models.License(
             org_id=org.id,
             plan_id=plan_id,
             status="ACTIVE",
-            valid_until=new_expiry
+            valid_until=new_expiry,
+            **entitlement_fields,
         )
         db.add(license_rec)
+
+    meta = {
+        "plan_id": plan_id,
+        "event_id": str(event_id) if event_id else None,
+        "valid_until": new_expiry.isoformat(),
+        "timestamp": datetime.datetime.utcnow().isoformat(),
+    }
+    if extra_metadata:
+        meta.update(extra_metadata)
 
     # Append immutable audit log
     audit_entry = models.AuditLog(
         org_id=org.id,
         event_type="LICENSE_PROVISIONED",
-        actor_type="SYSTEM",
-        actor_id="SYSTEM_BILLING_GATEWAY",
+        actor_type=actor_type,
+        actor_id=actor_id,
         action="PLAN_UPGRADED_AND_LICENSE_RENEWED",
         resource=f"license:{plan_id}",
         result="SUCCESS",
-        metadata_json={
-            "plan_id": plan_id,
-            "event_id": str(event_id) if event_id else None,
-            "valid_until": new_expiry.isoformat(),
-            "timestamp": datetime.datetime.utcnow().isoformat()
-        }
+        metadata_json=meta,
     )
     db.add(audit_entry)
 

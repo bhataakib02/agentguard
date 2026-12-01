@@ -101,13 +101,13 @@ export function middleware(request: NextRequest) {
   }
 
   // Redirect logged-in users attempting to access login/register pages
+  // (Keep /verify-email reachable for signed-in users confirming an email link)
   const isGuestOnlyRoute = [
     "/login",
     "/register",
     "/forgot-password",
     "/reset-password",
     "/verify-otp",
-    "/verify-email",
   ].some((route) => pathname === route || pathname.startsWith(`${route}/`));
 
   if (token && isGuestOnlyRoute) {
